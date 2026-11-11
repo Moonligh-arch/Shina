@@ -1,0 +1,19 @@
+{
+    "dataset_version": 1,
+    "sources": {
+        "conversation": {
+            "path": "C:\\Users\\Sonata\\LocalAI\\data\\training\\conversation_dataset.jsonl",
+            "exists": true,
+            "examples": 29
+        },
+        "memory": {
+            "path": "C:\\Users\\Sonata\\LocalAI\\data\\training\\memory_dataset.jsonl",
+            "exists": true,
+            "examples": 7
+        }
+    },
+    "summary": {
+        "total_examples": 36,
+        "ready_for_training": true
+    }
+}
