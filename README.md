@@ -1,4 +1,4 @@
-# 🌸 Shina — Local Living AI Companion
+#  Shina — Local Living AI Companion
 
 **Shina** adalah pendamping AI lokal (*Local AI Companion*) yang berjalan sepenuhnya di perangkat sendiri di atas **Ollama (`qwen3.5:4b`)**, **SQLite3 (`WAL` + `FTS5`)**, **PySide6**, dan **Pycairo**.
 
@@ -6,7 +6,7 @@ Berbeda dari asisten AI kaku pada umumnya, Shina dirancang memiliki kepribadian 
 
 ---
 
-## ✨ Fitur Utama
+##  Fitur Utama
 
 1. **Satu Otak, Dua Wajah (`GUI` & `CLI`)**
    - Antarmuka desktop modern (`shina_gui.py`) dan terminal (`shina_cli.py`) terhubung langsung ke satu mesin pusat (`ShinaEngine`) tanpa duplikasi logika.
@@ -24,7 +24,7 @@ Berbeda dari asisten AI kaku pada umumnya, Shina dirancang memiliki kepribadian 
 
 ---
 
-## 📂 Struktur Proyek
+##  Struktur Proyek
 
 ```text
 Shina/
@@ -55,7 +55,7 @@ Shina/
 
 ---
 
-## 🚀 Cara Setup & Menjalankan (Ubuntu & Windows)
+##  Cara Setup & Menjalankan (Ubuntu & Windows)
 
 ### Prasyarat
 - **Python 3.10+**
@@ -112,7 +112,7 @@ Buka file `.env` lalu isi `SHINA_KEY` dengan sandi rahasia milikmu:
 
 ---
 
-## 🔒 Menyimpan Ingatan Sebelum `git push`
+##  Menyimpan Ingatan Sebelum `git push`
 
 Setiap selesai mengobrol dan ingin mem-backup ingatan terbaru ke repositori Git agar bisa dilanjutkan di perangkat lain:
 
