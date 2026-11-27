@@ -11,3 +11,15 @@ venv/
 
 *.log
 .cache/
+GEMINI.md
+.agents/
+.agent/
+
+# Lindungi database & obrolan mentah agar tidak bocor di Git
+*.db
+*.db-wal
+*.db-shm
+data/*
+!data/shina_memory.vault
+legacy_v1/data/
+legacy_v1/generated/

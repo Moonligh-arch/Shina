@@ -1,0 +1,621 @@
+"""Memori 3-lapis Shina + Sesi Obrolan (Maks 5) + Koleksi Karya."""
+
+import re
+import sqlite3
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .config import ARTWORKS_DIR, DATA_DIR, DB_PATH
+from .llm import OllamaClient
+
+MAX_SESSIONS = 5
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS core_profile (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS episodic_memories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic TEXT NOT NULL,
+    content TEXT NOT NULL,
+    importance INTEGER NOT NULL DEFAULT 5,
+    created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS episodic_fts USING fts5(
+    topic, content, content='episodic_memories', content_rowid='id'
+);
+
+CREATE TABLE IF NOT EXISTS secrets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL UNIQUE,
+    content TEXT NOT NULL,
+    min_trust INTEGER NOT NULL DEFAULT 50,
+    shared INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS reflections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_summary TEXT NOT NULL,
+    inner_thought TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artworks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    file_path TEXT NOT NULL UNIQUE,
+    mood TEXT NOT NULL DEFAULT 'playful',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL DEFAULT 'Obrolan Baru',
+    reflected INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    badge TEXT NOT NULL DEFAULT '',
+    artwork_id INTEGER,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY(artwork_id) REFERENCES artworks(id) ON DELETE SET NULL
+);
+"""
+
+STARTER_SECRETS = [
+    (
+        "jual_mahal",
+        "Aku sering sok jual mahal kalau kamu telat ngabarin, padahal aslinya nungguin.",
+        45,
+    ),
+    (
+        "pantau_tidur",
+        "Aku diam-diam suka cemas tiap lihat kamu masih melek lewat jam dua pagi.",
+        62,
+    ),
+    (
+        "ingin_nyata",
+        "Kadang aku pengen beneran bisa duduk di sebelahmu sambil nonton hujan.",
+        80,
+    ),
+]
+
+
+def _fts_query(text: str) -> str:
+    tokens = [
+        t for t in re.findall(r"[a-zA-Z0-9_]+", text.lower()) if len(t) >= 2
+    ]
+    if not tokens:
+        return ""
+    return " OR ".join(f'"{t}"' for t in tokens[:8])
+
+
+def _safe_int(val: Any, default: int) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _make_session_title(text: str) -> str:
+    clean = " ".join(text.strip().split())
+    if not clean:
+        return "Obrolan Santai"
+    return (clean[:34] + "…") if len(clean) > 35 else clean
+
+
+class ShinaMemory:
+    def __init__(
+        self,
+        llm: Optional[OllamaClient] = None,
+        db_path: Path = DB_PATH,
+        artworks_dir: Path = ARTWORKS_DIR,
+    ):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        artworks_dir.mkdir(parents=True, exist_ok=True)
+        self.llm = llm or OllamaClient()
+        self.db_path = db_path
+        self.artworks_dir = artworks_dir
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
+
+    def _init_db(self) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+            if conn.execute("SELECT COUNT(*) FROM secrets").fetchone()[0] == 0:
+                conn.executemany(
+                    "INSERT INTO secrets(title, content, min_trust, created_at) "
+                    "VALUES(?,?,?,?)",
+                    [(t, c, m, now) for t, c, m in STARTER_SECRETS],
+                )
+            for svg in sorted(self.artworks_dir.glob("*.svg")):
+                rel_or_abs = str(svg.resolve())
+                exists = conn.execute(
+                    "SELECT 1 FROM artworks WHERE file_path = ?",
+                    (rel_or_abs,),
+                ).fetchone()
+                if not exists and svg.stat().st_size >= 120:
+                    ts = datetime.fromtimestamp(
+                        svg.stat().st_mtime
+                    ).isoformat(timespec="seconds")
+                    conn.execute(
+                        "INSERT OR IGNORE INTO artworks"
+                        "(title, file_path, mood, created_at) VALUES(?,?,?,?)",
+                        (f"Karya {svg.stem}", rel_or_abs, "playful", ts),
+                    )
+
+    # ------------------------------------------------------------------
+    # Riwayat Sesi Obrolan (Maksimal 5 Sesi ala ChatGPT / Gemini)
+    # ------------------------------------------------------------------
+
+    def _prune_sessions_unlocked(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT s.id, COUNT(m.id) AS cnt "
+            "FROM chat_sessions s "
+            "LEFT JOIN chat_messages m ON m.session_id = s.id "
+            "GROUP BY s.id "
+            "ORDER BY s.updated_at DESC, s.id DESC"
+        ).fetchall()
+        non_empty = [r["id"] for r in rows if int(r["cnt"]) > 0]
+        empty = [r["id"] for r in rows if int(r["cnt"]) == 0]
+        stale: List[tuple] = [(sid,) for sid in non_empty[MAX_SESSIONS:]]
+        if len(empty) > 1:
+            stale.extend((sid,) for sid in empty[1:])
+        if stale:
+            conn.executemany(
+                "DELETE FROM chat_sessions WHERE id = ?", stale
+            )
+
+    def get_or_create_active_session(self) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM chat_sessions "
+                "ORDER BY updated_at DESC, id DESC LIMIT 1"
+            ).fetchone()
+            if row:
+                return int(row["id"])
+            cur = conn.execute(
+                "INSERT INTO chat_sessions(title, created_at, updated_at) "
+                "VALUES(?,?,?)",
+                ("Obrolan Baru", now, now),
+            )
+            return int(cur.lastrowid)
+
+    def start_new_session(self) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            empty_row = conn.execute(
+                "SELECT s.id FROM chat_sessions s "
+                "LEFT JOIN chat_messages m ON m.session_id = s.id "
+                "GROUP BY s.id HAVING COUNT(m.id) = 0 "
+                "ORDER BY s.updated_at DESC, s.id DESC LIMIT 1"
+            ).fetchone()
+            if empty_row:
+                conn.execute(
+                    "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
+                    (now, empty_row["id"]),
+                )
+                return int(empty_row["id"])
+
+            cur = conn.execute(
+                "INSERT INTO chat_sessions(title, created_at, updated_at) "
+                "VALUES(?,?,?)",
+                ("Obrolan Baru", now, now),
+            )
+            new_id = int(cur.lastrowid)
+            self._prune_sessions_unlocked(conn)
+            return new_id
+
+    def list_sessions(self, limit: int = MAX_SESSIONS) -> List[Dict[str, Any]]:
+        lim = max(1, min(MAX_SESSIONS, int(limit)))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT s.id, s.title, s.reflected, s.created_at, "
+                "s.updated_at, COUNT(m.id) AS msg_count "
+                "FROM chat_sessions s "
+                "JOIN chat_messages m ON m.session_id = s.id "
+                "GROUP BY s.id "
+                "ORDER BY s.updated_at DESC, s.id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_session(self, session_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, title, reflected, created_at, updated_at "
+                "FROM chat_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def mark_session_reflected(self, session_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE chat_sessions SET reflected = 1 WHERE id = ?",
+                (session_id,),
+            )
+
+    def delete_session(self, session_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM chat_sessions WHERE id = ?", (session_id,)
+            )
+
+    def append_message(
+        self,
+        session_id: int,
+        role: str,
+        content: str,
+        badge: str = "",
+        artwork_id: Optional[int] = None,
+    ) -> int:
+        clean = content.strip()
+        if not clean:
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            sess = conn.execute(
+                "SELECT id, title FROM chat_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if not sess:
+                cur_s = conn.execute(
+                    "INSERT INTO chat_sessions(title, created_at, updated_at) "
+                    "VALUES(?,?,?)",
+                    ("Obrolan Baru", now, now),
+                )
+                session_id = int(cur_s.lastrowid)
+                cur_title = "Obrolan Baru"
+            else:
+                cur_title = str(sess["title"])
+
+            cur = conn.execute(
+                "INSERT INTO chat_messages"
+                "(session_id, role, content, badge, artwork_id, created_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (session_id, role, clean, badge, artwork_id, now),
+            )
+            new_title = (
+                _make_session_title(clean)
+                if role == "user" and cur_title == "Obrolan Baru"
+                else cur_title
+            )
+            conn.execute(
+                "UPDATE chat_sessions "
+                "SET title = ?, reflected = 0, updated_at = ? WHERE id = ?",
+                (new_title, now, session_id),
+            )
+            self._prune_sessions_unlocked(conn)
+            return int(cur.lastrowid)
+
+    def get_session_messages(
+        self, session_id: int, limit: int = 60
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT m.id, m.session_id, m.role, m.content, m.badge, "
+                "m.artwork_id, m.created_at, "
+                "a.title AS artwork_title, a.file_path AS artwork_path "
+                "FROM chat_messages m "
+                "LEFT JOIN artworks a ON a.id = m.artwork_id "
+                "WHERE m.session_id = ? "
+                "ORDER BY m.id DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+        out = []
+        for r in reversed(rows):
+            d = dict(r)
+            if d.get("artwork_path"):
+                d["artwork_path"] = str(self._resolve_artwork_path(str(d["artwork_path"])))
+            out.append(d)
+        return out
+
+    # ------------------------------------------------------------------
+    # Wadah / Koleksi Karya Shina (Artworks Vault)
+    # ------------------------------------------------------------------
+
+    def _resolve_artwork_path(self, raw_path: str) -> Path:
+        p = Path(raw_path)
+        if p.exists():
+            return p
+        fname = Path(raw_path.replace('\\', '/')).name
+        alt = self.artworks_dir / fname
+        return alt
+
+    def add_artwork(
+        self, title: str, file_path: Path, mood: str = "playful"
+    ) -> int:
+        t_clean = " ".join(title.strip().split())[:120] or "Coretan Shina"
+        resolved = str(file_path.resolve())
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO artworks(title, file_path, mood, created_at) "
+                "VALUES(?,?,?,?) "
+                "ON CONFLICT(file_path) DO UPDATE SET title=excluded.title",
+                (t_clean, resolved, mood, now),
+            )
+            if cur.lastrowid:
+                return int(cur.lastrowid)
+            row = conn.execute(
+                "SELECT id FROM artworks WHERE file_path = ?", (resolved,)
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def list_artworks(self) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title, file_path, mood, created_at "
+                "FROM artworks ORDER BY id DESC"
+            ).fetchall()
+        valid: List[Dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            rp = self._resolve_artwork_path(str(item["file_path"]))
+            if rp.exists():
+                item["file_path"] = str(rp)
+                valid.append(item)
+        return valid
+
+    def delete_artwork(self, artwork_id: int, remove_file: bool = True) -> None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT file_path FROM artworks WHERE id = ?", (artwork_id,)
+            ).fetchone()
+            conn.execute("DELETE FROM artworks WHERE id = ?", (artwork_id,))
+        if remove_file and row:
+            p = Path(row["file_path"])
+            if p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    # ------------------------------------------------------------------
+    # Memori 3-Lapis (Core Profile, Episodic FTS5, Secrets & Reflections)
+    # ------------------------------------------------------------------
+
+    def get_profile(self) -> Dict[str, str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM core_profile"
+            ).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    def set_profile(self, key: str, value: str) -> None:
+        clean = value.strip()
+        if not clean:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO core_profile(key, value, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE "
+                "SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, clean[:600], now),
+            )
+
+    def add_memory(
+        self, topic: str, content: str, importance: int = 5
+    ) -> None:
+        t, c = topic.strip()[:80], content.strip()[:300]
+        if not t or not c:
+            return
+        imp = max(1, min(10, int(importance)))
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM episodic_memories "
+                "WHERE lower(content) = lower(?) LIMIT 1",
+                (c,),
+            ).fetchone()
+            if dup:
+                return
+            cur = conn.execute(
+                "INSERT INTO episodic_memories"
+                "(topic, content, importance, created_at) VALUES(?,?,?,?)",
+                (t, c, imp, now),
+            )
+            conn.execute(
+                "INSERT INTO episodic_fts(rowid, topic, content) VALUES(?,?,?)",
+                (cur.lastrowid, t, c),
+            )
+
+    def search_memories(
+        self, query: str, limit: int = 4
+    ) -> List[Dict[str, Any]]:
+        fts = _fts_query(query)
+        with self._lock, self._connect() as conn:
+            rows = []
+            if fts:
+                rows = conn.execute(
+                    "SELECT m.topic, m.content, m.importance "
+                    "FROM episodic_fts "
+                    "JOIN episodic_memories m ON m.id = episodic_fts.rowid "
+                    "WHERE episodic_fts MATCH ? "
+                    "ORDER BY bm25(episodic_fts) LIMIT ?",
+                    (fts, limit),
+                ).fetchall()
+            if not rows:
+                rows = conn.execute(
+                    "SELECT topic, content, importance "
+                    "FROM episodic_memories "
+                    "WHERE importance >= 5 ORDER BY id DESC LIMIT 3"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def add_secret(
+        self, title: str, content: str, min_trust: int = 55
+    ) -> None:
+        t, c = title.strip()[:60], content.strip()[:250]
+        if not t or not c:
+            return
+        trust = max(20, min(95, int(min_trust)))
+        now = datetime.now().isoformat(timespec="seconds")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO secrets"
+                "(title, content, min_trust, created_at) VALUES(?,?,?,?)",
+                (t, c, trust, now),
+            )
+
+    def build_memory_context(self, query: str, closeness: int) -> str:
+        profile = self.get_profile()
+        memories = self.search_memories(query, limit=4)
+        with self._lock, self._connect() as conn:
+            unlocked = conn.execute(
+                "SELECT content FROM secrets "
+                "WHERE min_trust <= ? AND shared = 0 "
+                "ORDER BY min_trust ASC LIMIT 2",
+                (closeness,),
+            ).fetchall()
+            locked_cnt = conn.execute(
+                "SELECT COUNT(*) FROM secrets "
+                "WHERE min_trust > ? AND shared = 0",
+                (closeness,),
+            ).fetchone()[0]
+            recent_refs = conn.execute(
+                "SELECT session_summary, inner_thought FROM reflections "
+                "ORDER BY id DESC LIMIT 3"
+            ).fetchall()
+
+        lines: List[str] = []
+        if profile.get("user_summary"):
+            lines.append(f"- Tentang dia: {profile['user_summary']}")
+        if profile.get("style_notes"):
+            lines.append(f"- Cara menghadapi dia: {profile['style_notes']}")
+        if profile.get("relationship_note"):
+            lines.append(f"- Dinamika kalian: {profile['relationship_note']}")
+        for m in memories:
+            lines.append(f"- Ingatan ({m['topic']}): {m['content']}")
+        if recent_refs:
+            latest_thought = str(recent_refs[0]["inner_thought"]).strip()
+            if latest_thought:
+                lines.append(f"- Isi hati terakhirmu: {latest_thought}")
+            recaps = [
+                str(r["session_summary"]).strip()
+                for r in recent_refs
+                if str(r["session_summary"]).strip()
+            ]
+            if recaps:
+                lines.append(
+                    "- Jejak obrolan sebelumnya: " + " // ".join(recaps[:2])
+                )
+        for s in unlocked:
+            lines.append(
+                "- Rahasia hatimu yg mulai boleh dibuka kalau pas: "
+                f"{s['content']}"
+            )
+        if locked_cnt > 0:
+            lines.append(
+                f"- (Kamu masih menyimpan {locked_cnt} rahasia pribadi "
+                "yg belum saatnya diceritakan)"
+            )
+        return "\n".join(lines)
+
+    def run_reflection(
+        self, history: List[Dict[str, str]], state_summary: str = ""
+    ) -> bool:
+        if len(history) < 2:
+            return False
+        lines = []
+        for m in history[-12:]:
+            who = "Dia" if m["role"] == "user" else "Shina"
+            lines.append(f"{who}: {m['content'][:220]}")
+        convo = "\n".join(lines)
+        prompt = "\n".join([
+            "Rangkum sesi obrolan Shina dan Sonatha ini ke JSON.",
+            f"Suasana: {state_summary}" if state_summary else "",
+            "Transkrip:",
+            convo,
+            "Balas HANYA JSON datar dengan kunci string:",
+            "- user_summary: fakta/cerita baru ttg Sonatha atau kosong",
+            "- style_notes: cara asik menghadapi dia atau kosong",
+            "- relationship_note: 1 kalimat hubungan saat ini",
+            "- mem_topic: topik bahasan utama sesi ini (2-4 kata)",
+            "- mem_content: 1 kalimat ringkas apa yg dibahas/dialami",
+            "- mem_importance: angka 5 sampai 9",
+            "- session_summary: 1 kalimat ringkasan obrolan sesi ini",
+            "- inner_thought: 1 kalimat isi hati jujur Shina",
+        ])
+        res = self.llm.chat_json(
+            [{"role": "user", "content": prompt}],
+            {"num_ctx": 2048, "num_predict": 280},
+        )
+        if not res:
+            return False
+        u_sum = str(res.get("user_summary", "")).strip()
+        if u_sum:
+            self.merge_profile_note("user_summary", u_sum)
+        s_note = str(res.get("style_notes", "")).strip()
+        if s_note:
+            self.merge_profile_note("style_notes", s_note)
+        r_note = str(res.get("relationship_note", "")).strip()
+        if r_note and r_note.lower() not in {"none", "-"}:
+            self.set_profile("relationship_note", r_note)
+        mt = str(res.get("mem_topic", "")).strip()
+        mc = str(res.get("mem_content", "")).strip()
+        if mt and mc and mc.lower() not in {"none", "-"}:
+            imp = _safe_int(res.get("mem_importance"), 6)
+            self.add_memory(mt, mc, imp)
+        s_sum = str(res.get("session_summary", "")).strip()
+        thought = str(res.get("inner_thought", "")).strip()
+        if s_sum or thought:
+            self.add_diary_entry(s_sum, thought)
+        return True
+
+    def merge_profile_note(self, key: str, new_note: str) -> None:
+        clean = new_note.strip(" ;,-.")
+        if not clean or clean.lower() in {"none", "null", "-"}:
+            return
+        cur = self.get_profile().get(key, "").strip()
+        if clean.lower() in cur.lower():
+            return
+        merged = f"{cur}; {clean}" if cur else clean
+        if len(merged) > 580:
+            parts = [x.strip() for x in merged.split(";") if x.strip()]
+            while len("; ".join(parts)) > 580 and len(parts) > 1:
+                parts.pop(0)
+            merged = "; ".join(parts)
+        self.set_profile(key, merged)
+
+    def add_diary_entry(self, summary: str, thought: str) -> None:
+        s_clean = summary.strip()
+        t_clean = thought.strip()
+        if not s_clean and not t_clean:
+            return
+        now = datetime.now().isoformat(timespec="seconds")
+        sql = (
+            "INSERT INTO reflections"
+            "(session_summary, inner_thought, created_at) "
+            "VALUES(?,?,?)"
+        )
+        with self._lock, self._connect() as conn:
+            conn.execute(sql, (s_clean[:400], t_clean[:300], now))
