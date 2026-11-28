@@ -36,13 +36,20 @@ def _short_date(iso_str: str) -> str:
 
 
 class StreamWorker(QObject):
+    idle_bubble_ready = Signal(str)
     chunk_ready = Signal(str)
     finished_turn = Signal(int, str, str)
 
-    def __init__(self, engine: ShinaEngine, text: str) -> None:
+    def __init__(
+        self,
+        engine: ShinaEngine,
+        text: str = "",
+        idle_mode: bool = False,
+    ) -> None:
         super().__init__()
         self._engine = engine
         self._text = text
+        self._idle_mode = idle_mode
         self._cancelled = threading.Event()
         self._thread = threading.Thread(
             target=self._run,
@@ -64,6 +71,25 @@ class StreamWorker(QObject):
 
     def _run(self) -> None:
         try:
+            if self._idle_mode:
+                stream = self._engine.idle_followup_stream()
+                started = False
+                try:
+                    for tok in stream:
+                        if self._cancelled.is_set():
+                            break
+                        if not started:
+                            started = True
+                            self.idle_bubble_ready.emit(
+                                self._engine.get_badge()
+                            )
+                        self.chunk_ready.emit(tok)
+                finally:
+                    stream.close()
+                if not self._cancelled.is_set():
+                    self.finished_turn.emit(0, "", "")
+                return
+
             def on_st(s: str) -> None:
                 if not self._cancelled.is_set():
                     self.chunk_ready.emit(s)
@@ -98,6 +124,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.engine = engine or ShinaEngine()
         self._worker: Optional[StreamWorker] = None
+        self._idle_bubble_open: bool = False
         self.setWindowTitle("Shina")
         self.resize(980, 640)
         self.setMinimumSize(780, 500)
@@ -109,6 +136,11 @@ class MainWindow(QMainWindow):
         self._sync_timer = QTimer(self)
         self._sync_timer.timeout.connect(self._sync_avatar)
         self._sync_timer.start(2500)
+
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setSingleShot(True)
+        self._idle_timer.timeout.connect(self._on_idle_timeout)
+        self._schedule_next_idle()
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -220,6 +252,7 @@ class MainWindow(QMainWindow):
             "QLineEdit:focus { border: 1px solid #ff7597; }"
             "QLineEdit:disabled { color: #6e7691; }"
         )
+        self.inp.textEdited.connect(self._on_user_typing)
         self.inp.returnPressed.connect(self._on_send)
         blay.addWidget(self.inp, 1)
 
@@ -242,11 +275,61 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(chat_page)
 
         self.gallery = GalleryView()
-        self.gallery.delete_artwork_requested.connect(self._on_delete_artwork)
+        self.gallery.delete_artwork_requested.connect(
+            self._on_delete_artwork
+        )
         self.stack.addWidget(self.gallery)
 
         rlay.addWidget(self.stack, 1)
         split.addWidget(right, 1)
+
+    def _schedule_next_idle(self) -> None:
+        self._idle_timer.stop()
+        delay_ms = self.engine.next_idle_delay_ms()
+        if delay_ms > 0:
+            self._idle_timer.start(delay_ms)
+
+    def _on_user_typing(self, txt: str) -> None:
+        if not txt.strip() or not self._idle_timer.isActive():
+            return
+        if self._idle_timer.remainingTime() < 25000:
+            self._idle_timer.start(25000)
+
+    def _on_idle_timeout(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        if self.inp.text().strip():
+            self._idle_timer.start(25000)
+            return
+        if self.stack.currentIndex() != 0:
+            self._idle_timer.start(20000)
+            return
+
+        gate_ms = self.engine.check_idle_gate_ms()
+        if gate_ms < 0:
+            return
+        if gate_ms > 0:
+            self._idle_timer.start(gate_ms)
+            return
+
+        self._idle_bubble_open = False
+        self._set_busy(True)
+        self._worker = StreamWorker(
+            self.engine, "", idle_mode=True
+        )
+        self._worker.idle_bubble_ready.connect(
+            self._on_idle_bubble_ready
+        )
+        self._worker.chunk_ready.connect(
+            self.chat.append_shina_token
+        )
+        self._worker.finished_turn.connect(self._on_done)
+        self._worker.start()
+
+    def _on_idle_bubble_ready(self, badge: str) -> None:
+        self._idle_bubble_open = True
+        self._sync_avatar()
+        self.chat.start_shina_bubble(badge)
 
     def _apply_gallery_btn_style(self, active: bool) -> None:
         if active:
@@ -273,7 +356,9 @@ class MainWindow(QMainWindow):
         if in_gallery:
             self.lbl_title.setText("Koleksi Karya Shina")
             return
-        sess = self.engine.memory.get_session(self.engine.current_session_id)
+        sess = self.engine.memory.get_session(
+            self.engine.current_session_id
+        )
         title = str(sess["title"]) if sess else "Obrolan Pribadi"
         self.lbl_title.setText(title)
 
@@ -283,7 +368,9 @@ class MainWindow(QMainWindow):
         if in_gallery:
             self.btn_gallery.setText("💬 Kembali ke Chat")
         else:
-            self.btn_gallery.setText(f"🎨 Koleksi Karya ({len(items)})")
+            self.btn_gallery.setText(
+                f"🎨 Koleksi Karya ({len(items)})"
+            )
         self._apply_gallery_btn_style(active=in_gallery)
         if in_gallery:
             self.gallery.set_artworks(items)
@@ -306,7 +393,9 @@ class MainWindow(QMainWindow):
             "QMenu::item {"
             " padding: 8px 14px; border-radius: 6px; font-size: 12.5px;"
             "}"
-            "QMenu::item:selected { background: #272f4a; color: #ff9ebb; }"
+            "QMenu::item:selected {"
+            " background: #272f4a; color: #ff9ebb;"
+            "}"
             "QMenu::separator {"
             " height: 1px; background: #252c45; margin: 5px 4px;"
             "}"
@@ -326,10 +415,15 @@ class MainWindow(QMainWindow):
                 mark = "● " if is_cur else "   "
                 t_str = _short_date(str(s.get("updated_at", "")))
                 cnt = int(s.get("msg_count", 0))
-                suffix = f"  ({cnt // 2} chat • {t_str})" if cnt else "  (baru)"
+                suffix = (
+                    f"  ({cnt // 2} chat • {t_str})"
+                    if cnt else "  (baru)"
+                )
                 act = menu.addAction(f"{mark}{s['title']}{suffix}")
                 act.triggered.connect(
-                    lambda _c=False, target=sid: self._on_switch_session(target)
+                    lambda _c=False, target=sid: (
+                        self._on_switch_session(target)
+                    )
                 )
 
         pos = self.btn_history.mapToGlobal(
@@ -345,6 +439,7 @@ class MainWindow(QMainWindow):
         self.chat.load_messages(msgs, self.engine.get_badge())
         self._refresh_artworks_badge()
         self._refresh_header_title()
+        self._schedule_next_idle()
         self.inp.setFocus()
 
     def _toggle_gallery_view(self) -> None:
@@ -403,6 +498,7 @@ class MainWindow(QMainWindow):
         self._refresh_artworks_badge()
         self._refresh_header_title()
         self._sync_avatar()
+        self._schedule_next_idle()
         self.inp.setFocus()
 
     def _on_send(self) -> None:
@@ -411,6 +507,7 @@ class MainWindow(QMainWindow):
         txt = self.inp.text().strip()
         if not txt:
             return
+        self._idle_timer.stop()
         if self.stack.currentIndex() != 0:
             self.stack.setCurrentIndex(0)
             self._refresh_artworks_badge()
@@ -418,9 +515,12 @@ class MainWindow(QMainWindow):
         self.chat.add_user_bubble(txt)
         self._sync_avatar()
         self.chat.start_shina_bubble(self.engine.get_badge())
+        self._idle_bubble_open = True
         self._set_busy(True)
 
-        self._worker = StreamWorker(self.engine, txt)
+        self._worker = StreamWorker(
+            self.engine, txt, idle_mode=False
+        )
         self._worker.chunk_ready.connect(
             self.chat.append_shina_token
         )
@@ -430,24 +530,29 @@ class MainWindow(QMainWindow):
     def _on_done(
         self, art_id: int, art_title: str, err: str
     ) -> None:
-        if err:
+        if err and self._idle_bubble_open:
             self.chat.append_shina_token(
                 f"\n[Koneksi terputus: {err}]"
             )
-        self.chat.finish_shina_bubble(
-            artwork_id=art_id if art_id > 0 else None,
-            artwork_title=art_title,
-        )
+        if self._idle_bubble_open:
+            self.chat.finish_shina_bubble(
+                artwork_id=art_id if art_id > 0 else None,
+                artwork_title=art_title,
+            )
+        self._idle_bubble_open = False
         self._set_busy(False)
         self._refresh_artworks_badge()
         self._refresh_header_title()
         self._sync_avatar()
+        self._schedule_next_idle()
 
     def closeEvent(self, event) -> None:
         self._sync_timer.stop()
+        self._idle_timer.stop()
         self.avatar.hide()
         if self._worker and self._worker.isRunning():
             try:
+                self._worker.idle_bubble_ready.disconnect()
                 self._worker.chunk_ready.disconnect()
                 self._worker.finished_turn.disconnect()
             except RuntimeError:

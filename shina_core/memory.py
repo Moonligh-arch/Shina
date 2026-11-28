@@ -474,16 +474,44 @@ class ShinaMemory:
     def add_secret(
         self, title: str, content: str, min_trust: int = 55
     ) -> None:
-        t, c = title.strip()[:60], content.strip()[:250]
-        if not t or not c:
+        slug = re.sub(r"[^a-z0-9_]+", "_", title.lower()).strip("_")[:50]
+        c = content.strip()[:250]
+        if not slug or len(c) < 12 or c.lower() in {"none", "null", "-"}:
             return
         trust = max(20, min(95, int(min_trust)))
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock, self._connect() as conn:
+            unshared_cnt = conn.execute(
+                "SELECT COUNT(*) FROM secrets WHERE shared = 0"
+            ).fetchone()[0]
+            if unshared_cnt >= 12:
+                return
             conn.execute(
                 "INSERT OR IGNORE INTO secrets"
                 "(title, content, min_trust, created_at) VALUES(?,?,?,?)",
-                (t, c, trust, now),
+                (slug, c, trust, now),
+            )
+
+    def get_unlocked_secrets(
+        self, closeness: int, limit: int = 2
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, title, content FROM secrets "
+                "WHERE min_trust <= ? AND shared = 0 "
+                "ORDER BY min_trust ASC LIMIT ?",
+                (closeness, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_secret_shared(self, title: str) -> None:
+        clean = title.strip().lower()
+        if not clean or clean in {"none", "null", "-"}:
+            return
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE secrets SET shared = 1 WHERE lower(title) = ?",
+                (clean,),
             )
 
     def build_memory_context(self, query: str, closeness: int) -> str:
@@ -495,6 +523,10 @@ class ShinaMemory:
                 "WHERE min_trust <= ? AND shared = 0 "
                 "ORDER BY min_trust ASC LIMIT 2",
                 (closeness,),
+            ).fetchall()
+            shared_rows = conn.execute(
+                "SELECT content FROM secrets "
+                "WHERE shared = 1 ORDER BY id DESC LIMIT 2"
             ).fetchall()
             locked_cnt = conn.execute(
                 "SELECT COUNT(*) FROM secrets "
@@ -533,6 +565,11 @@ class ShinaMemory:
                 "- Rahasia hatimu yg mulai boleh dibuka kalau pas: "
                 f"{s['content']}"
             )
+        for sr in shared_rows:
+            lines.append(
+                "- Rahasia pribadimu yg dulu udah pernah kamu jujurin ke dia: "
+                f"{sr['content']}"
+            )
         if locked_cnt > 0:
             lines.append(
                 f"- (Kamu masih menyimpan {locked_cnt} rahasia pribadi "
@@ -564,10 +601,15 @@ class ShinaMemory:
             "- mem_importance: angka 5 sampai 9",
             "- session_summary: 1 kalimat ringkasan obrolan sesi ini",
             "- inner_thought: 1 kalimat isi hati jujur Shina",
+            "- new_secret_title: kode unik snake_case (2-3 kata) jika muncul "
+            "perasaan/gengsi terpendam baru di hati Shina, atau kosong",
+            "- new_secret_content: 1 kalimat rahasia batin baru Shina "
+            "(pakai sudut pandang 'Aku...'), atau kosong",
+            "- new_secret_trust: angka 45 sampai 85",
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": prompt}],
-            {"num_ctx": 2048, "num_predict": 280},
+            {"num_ctx": 2048, "num_predict": 320},
         )
         if not res:
             return False
@@ -589,6 +631,11 @@ class ShinaMemory:
         thought = str(res.get("inner_thought", "")).strip()
         if s_sum or thought:
             self.add_diary_entry(s_sum, thought)
+        sec_t = str(res.get("new_secret_title", "")).strip()
+        sec_c = str(res.get("new_secret_content", "")).strip()
+        if sec_t and sec_c:
+            sec_tr = _safe_int(res.get("new_secret_trust"), 60)
+            self.add_secret(sec_t, sec_c, sec_tr)
         return True
 
     def merge_profile_note(self, key: str, new_note: str) -> None:

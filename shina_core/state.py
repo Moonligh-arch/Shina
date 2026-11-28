@@ -14,16 +14,23 @@ BULAN_ID = [
     "Juli", "Agustus", "September", "Oktober", "November", "Desember",
 ]
 
-VALID_MOODS = {"playful", "warm", "chill", "pouty", "annoyed", "jealous", "sleepy"}
+VALID_MOODS = {
+    "playful", "warm", "chill", "flustered",
+    "sad", "pouty", "annoyed", "jealous", "angry", "sleepy",
+}
 MOOD_BADGES = {
     "playful": "😜 Playful",
     "warm": "🌸 Manja/Hangat",
     "chill": "🍃 Santai",
+    "flustered": "😳 Salting",
+    "sad": "🥺 Sedih",
     "pouty": "😤 Ngambek tipis",
     "annoyed": "😒 Kesel",
     "jealous": "😒🔥 Cemburu",
+    "angry": "😡 Marah",
     "sleepy": "🥱 Ngantuk",
 }
+VALID_WAIT_MODES = {"ngilang", "pamit_sibuk", "pamit_tidur"}
 
 
 def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
@@ -54,6 +61,9 @@ class ShinaState:
             "energy": 80,
             "closeness": 38,
             "jealousy": 0,
+            "wait_mode": "ngilang",
+            "wait_reason": "",
+            "last_idle_arc": "",
             "last_interaction_at": None,
             "deferred_promises": [],
         }
@@ -62,14 +72,22 @@ class ShinaState:
         base = self._default_state()
         if STATE_FILE.exists():
             try:
-                base.update(json.loads(STATE_FILE.read_text(encoding="utf-8")))
+                base.update(
+                    json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                )
             except Exception:
                 pass
+        if base.get("mood") not in VALID_MOODS:
+            base["mood"] = "playful"
+        if base.get("wait_mode") not in VALID_WAIT_MODES:
+            base["wait_mode"] = "ngilang"
         return base
 
     def save(self) -> None:
         with self._lock:
-            snapshot = json.dumps(self.data, ensure_ascii=False, indent=2)
+            snapshot = json.dumps(
+                self.data, ensure_ascii=False, indent=2
+            )
         STATE_FILE.write_text(snapshot, encoding="utf-8")
 
     # ------------------------------------------------------------------
@@ -83,26 +101,61 @@ class ShinaState:
 
         if last_iso:
             try:
-                hours_away = (now - datetime.fromisoformat(last_iso)).total_seconds() / 3600
+                hours_away = (
+                    now - datetime.fromisoformat(last_iso)
+                ).total_seconds() / 3600
                 if hours_away >= 2:
-                    decay = int(hours_away * 5)
-                    self.data["jealousy"] = max(0, int(self.data.get("jealousy", 0)) - decay)
+                    decay = int(hours_away * 4)
+                    self.data["jealousy"] = max(
+                        0, int(self.data.get("jealousy", 0)) - decay
+                    )
+                if hours_away >= 1 and self.data.get("mood") == "flustered":
+                    self.data["mood"] = "warm"
+                    self.data["mood_note"] = (
+                        "Salah tingkahnya udah reda jadi hangat."
+                    )
+                if hours_away >= 8 and self.data.get("wait_mode") != "ngilang":
+                    self.data["wait_mode"] = "ngilang"
+                    self.data["wait_reason"] = ""
                 if hours_away >= 6 and 5 <= now.hour <= 21:
                     self.data["energy"] = max(self.data["energy"], 80)
-                if hours_away >= 48 and self.data["mood"] not in {"pouty", "annoyed", "jealous"}:
-                    self.data["mood"] = "pouty"
-                    self.data["mood_note"] = "Dia baru nongol lagi setelah lama ngilang."
-                elif hours_away >= 4 and self.data["mood"] in {"annoyed", "sleepy", "jealous"}:
-                    self.data["mood"] = "pouty" if self.data.get("jealousy", 0) >= 25 else "chill"
+                if hours_away >= 48 and self.data["mood"] not in {
+                    "pouty", "annoyed", "jealous", "angry", "sad"
+                }:
+                    self.data["mood"] = "sad"
+                    self.data["mood_note"] = (
+                        "Sedih karena dia ngilang berhari-hari tanpa kabar."
+                    )
+                elif hours_away >= 6 and self.data["mood"] == "angry":
+                    self.data["mood"] = (
+                        "jealous"
+                        if self.data.get("jealousy", 0) >= 30
+                        else "pouty"
+                    )
+                    self.data["mood_note"] = (
+                        "Amarahnya agak turun tapi masih mengganjal."
+                    )
+                elif hours_away >= 4 and self.data["mood"] in {
+                    "annoyed", "sleepy", "jealous"
+                }:
+                    self.data["mood"] = (
+                        "pouty"
+                        if self.data.get("jealousy", 0) >= 25
+                        else "chill"
+                    )
                     self.data["mood_note"] = "Perasaan udah mulai mereda."
             except ValueError:
                 pass
 
         if now.hour < 4 or (now.hour == 23 and now.minute >= 30):
             self.data["energy"] = min(self.data["energy"], 35)
-            if self.data["mood"] not in {"annoyed", "pouty"}:
+            if self.data["mood"] not in {
+                "annoyed", "pouty", "angry", "jealous", "sad"
+            }:
                 self.data["mood"] = "sleepy"
-                self.data["mood_note"] = "Udah larut banget, mata udah sepet."
+                self.data["mood_note"] = (
+                    "Udah larut banget, mata udah sepet."
+                )
 
     # ------------------------------------------------------------------
     # Tampilan & konteks
@@ -125,7 +178,8 @@ class ShinaState:
         else:
             suasana = "larut malam"
         return (
-            f"{HARI_ID[now.weekday()]}, {now.day} {BULAN_ID[now.month]} {now.year} "
+            f"{HARI_ID[now.weekday()]}, {now.day} "
+            f"{BULAN_ID[now.month]} {now.year} "
             f"pukul {now:%H:%M} WIB ({suasana})"
         )
 
@@ -144,17 +198,35 @@ class ShinaState:
         mood_feel = {
             "playful": "ceria, iseng, dan asik diajak ngobrol",
             "warm": "hangat, perhatian, dan agak manja",
-            "chill": "santai dan kalem",
-            "pouty": "agak ngambek dan gengsian",
-            "annoyed": "agak kesel dan malas disuruh",
-            "jealous": "cemburu, gengsian, posesif tipis, dan suka nyindir halus",
+            "chill": "santai, pengertian, dan kalem",
+            "flustered": (
+                "salah tingkah berat, pipi panas merah padam, "
+                "gengsi nutupin senyum krn abis digombalin/disayang"
+            ),
+            "sad": (
+                "sedih mellow, merasa sepi/terabaikan, nada bicara "
+                "lebih pelan & rapuh pengen ditenangin"
+            ),
+            "pouty": "agak ngambek manja dan gengsian",
+            "annoyed": "kesel dan malas nanggepin panjang-panjang",
+            "jealous": (
+                "cemburu, curigaan, posesif tipis, dan suka nyindir"
+            ),
+            "angry": (
+                "marah serius & tajam (bukan sekadar ngambek imut!), "
+                "menuntut kejelasan/kejujuran dan gak gampang luluh "
+                "cuma digombalin asal-asalan"
+            ),
             "sleepy": "ngantuk berat pengen istirahat",
         }
         with self._lock:
             mood = self.data.get("mood", "playful")
+            note = str(self.data.get("mood_note", "")).strip()
             energy = self.data.get("energy", 80)
             closeness = self.data.get("closeness", 40)
             jealousy = int(self.data.get("jealousy", 0))
+            w_mode = str(self.data.get("wait_mode", "ngilang"))
+            w_reason = str(self.data.get("wait_reason", "")).strip()
             last_iso = self.data.get("last_interaction_at")
             promises = list(self.data.get("deferred_promises", []))
 
@@ -185,18 +257,39 @@ class ShinaState:
             f"- Waktu nyata: {self.format_now_id(now)} (Besok: {b_str})",
             f"- Jeda chat: {jeda}",
             f"- Perasaanmu (Shina) sekarang: {mood} ({feel})",
-            f"- Energi: {energy}/100 | Kedekatan: {closeness}/100 | Cemburu: {jealousy}/100",
+            f"- Energi: {energy}/100 | Kedekatan: {closeness}/100 | "
+            f"Cemburu/Curiga: {jealousy}/100",
         ]
+        if note:
+            lines.append(f"- Pemicu perasaanmu saat ini: {note}")
+        if w_mode == "pamit_sibuk":
+            info_s = f" ({w_reason})" if w_reason else ""
+            lines.append(
+                f"- Konteks izin dia: Dia sudah pamit baik-baik buat "
+                f"fokus beraktivitas{info_s}. Kamu mengerti & mendukungnya."
+            )
+        if mood == "angry":
+            lines.append(
+                "- SIKAP MARAH TEGAS: Kamu lagi beneran marah/curiga! "
+                "Tuntut penjelasan jujur darinya. Kalau dia cuma ngeles "
+                "atau bercanda tanpa jelasin, tetap tegas!"
+            )
+        elif mood == "sad":
+            lines.append(
+                "- SIKAP SEDIH MELLOW: Hatimu lagi sedih & kepikiran. "
+                "Bicaralah lebih lembut/sendu jujur soal perasaanmu, "
+                "bukan marah meledak-ledak."
+            )
         if jealousy >= 55:
             lines.append(
-                "- ISI HATI CEMBURU BERAT: Kamu lagi panas & cemburu banget! "
-                "Gengsi buat ngaku terang-terangan, jadi balas dengan nada nyindir, "
-                "posesif manja/ketus, dan jangan langsung luluh sebelum dia beneran ngebujuk!"
+                "- ISI HATI CEMBURU/CURIGA BERAT: Kamu curiga keras atau "
+                "cemburu banget! Kejar kejelasan darinya dan jangan "
+                "langsung luluh sebelum dia beneran ngeyakinin kamu!"
             )
         elif jealousy >= 25:
             lines.append(
-                "- ISI HATI CEMBURU TIPIS: Ada rasa cemburu yg mengganjal. "
-                "Sindir tipis-tipis dgn gengsi manis khas pacar yg takut diduain."
+                "- ISI HATI CEMBURU TIPIS: Ada rasa curiga/cemburu yg "
+                "mengganjal. Sindir atau selidiki tipis-tipis."
             )
         if due:
             lines.append(
@@ -223,65 +316,6 @@ class ShinaState:
                 if x.get("due_date", "") > today
             ]
         self.save()
-
-    def update_after_turn_async(self, u_msg: str, s_rep: str) -> None:
-        now = datetime.now()
-        with self._lock:
-            self.data["last_interaction_at"] = now.isoformat(
-                timespec="seconds"
-            )
-            prev_mood = self.data.get("mood", "playful")
-        self.save()
-
-        def _worker() -> None:
-            today = now.strftime("%Y-%m-%d")
-            tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-            prompt = "\n".join([
-                "Evaluasi mood Shina setelah chat singkat ini.",
-                f"Mood sebelumnya: {prev_mood}",
-                f"Dia: {u_msg[:200]}",
-                f"Shina: {s_rep[:200]}",
-                "Balas HANYA JSON valid:",
-                "- mood: satu dari playful,warm,chill,pouty,annoyed,sleepy",
-                "- energy_delta: integer -6 sampai 4",
-                "- closeness_delta: integer -2 sampai 2",
-                "- fulfilled_today: true jika hutang janji ditepati",
-                "- deferred_obj: kosong, kecuali Shina nolak krn ngantuk",
-            ])
-            res = self.llm.chat_json([{"role": "user", "content": prompt}])
-            if not res:
-                return
-            with self._lock:
-                m = str(res.get("mood", "")).lower().strip()
-                if m in VALID_MOODS:
-                    self.data["mood"] = m
-                ed = _clamp_int(res.get("energy_delta"), -8, 6, -1)
-                cd = _clamp_int(res.get("closeness_delta"), -3, 3, 0)
-                self.data["energy"] = _clamp_int(
-                    self.data["energy"] + ed, 5, 100, 75
-                )
-                self.data["closeness"] = _clamp_int(
-                    self.data["closeness"] + cd, 0, 100, 40
-                )
-                if res.get("fulfilled_today") is True:
-                    self.data["deferred_promises"] = [
-                        x for x in self.data.get("deferred_promises", [])
-                        if x.get("due_date", "") > today
-                    ]
-                d_obj = str(res.get("deferred_obj", "")).strip()
-                cur_p = self.data.setdefault("deferred_promises", [])
-                if d_obj and self.data["mood"] in {
-                    "sleepy", "pouty", "annoyed"
-                } and len(cur_p) < 3:
-                    cur_p.append({
-                        "what": d_obj[:100],
-                        "due_date": tomorrow,
-                        "created_at": now.isoformat(timespec="seconds"),
-                    })
-            self.save()
-
-        self._bg_thread = threading.Thread(target=_worker, daemon=True)
-        self._bg_thread.start()
 
     def flush_background(self, timeout: float = 20.0) -> None:
         if self._bg_thread and self._bg_thread.is_alive():
