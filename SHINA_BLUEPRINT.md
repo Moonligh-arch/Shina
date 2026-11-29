@@ -157,3 +157,15 @@ Shina/
    Mengintegrasikan kemampuan menggambar vektor dengan validator yang bersih serta logika menerima/menolak sesuai *mood* & waktu.
 5. **Tahap 5 — `Shina GUI` Split Modern & Avatar Dinamis Prosedural (`ui/`, `shina_gui.py`):**
    Membangun wajah ekspresif prosedural Shina, *bubble chat streaming*, dan *inline SVG preview* murni tanpa elemen debug.
+
+6. **Tahap 6 — Dunia Harian Shina (*Living Context*):**
+   Fondasi dunia harian Shina sudah diimplementasikan: agenda berubah menurut hari dan waktu, konteksnya masuk ke prompt, dan agenda riset dapat memakai hasil pencarian web baca-saja. Daftar di bawah memisahkan bagian yang sudah masuk kode dari pengembangan tambahan.
+   - [x] ~~Agenda harian simulasi tersimpan dan berubah menurut tanggal serta waktu.~~
+   - [x] ~~Konteks agenda masuk ke prompt; kegiatan hanya diceritakan bila relevan dan tidak diklaim sebagai tindakan nyata.~~
+   - [x] ~~Agenda riset memicu pencarian web baca-saja; cuplikan hasil dan sumber disimpan di cache harian.~~
+   - [x] ~~Shina menandai kegiatan yang sudah diceritakan agar tidak mengulanginya.~~
+   - [ ] Personalisasi pencarian berdasarkan minat Shina dan topik yang memang relevan dengan obrolan, tanpa mengirim detail pribadi yang tidak perlu ke mesin pencari.
+   - [ ] Ingatan bertanggal dengan tingkat kepentingan dan pelupaan bertahap: momen kecil makin jarang terpanggil, fakta penting bertahan, dan hal yang sering dibahas kembali menguat.
+   - [ ] Perkaya dunia harian dengan kejadian dan agenda yang lebih bervariasi, serta riwayat kegiatan yang lebih panjang dari tujuh hari.
+   - [ ] Tingkatkan riset web dari cuplikan hasil pencarian menjadi pembacaan halaman terpilih dengan ringkasan, sumber, dan waktu pengambilan yang tersimpan.
+   - [ ] Jaga fokus percakapan: pilih satu hal yang paling nyambung dengan pesan terbaru, bawa kenangan atau agenda lama hanya saat membantu, dan hindari merangkum semua konteks sekaligus.

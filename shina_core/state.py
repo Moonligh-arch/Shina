@@ -135,6 +135,15 @@ class ShinaState:
                     self.data["mood_note"] = (
                         "Amarahnya agak turun tapi masih mengganjal."
                     )
+                elif hours_away >= 4 and self.data["mood"] == "sad":
+                    self.data["mood"] = (
+                        "chill"
+                        if self.data.get("jealousy", 0) >= 25
+                        else "warm"
+                    )
+                    self.data["mood_note"] = (
+                        "Sedihnya mulai reda setelah ada waktu untuk tenang."
+                    )
                 elif hours_away >= 4 and self.data["mood"] in {
                     "annoyed", "sleepy", "jealous"
                 }:
@@ -272,7 +281,8 @@ class ShinaState:
             lines.append(
                 "- SIKAP MARAH TEGAS: Kamu lagi beneran marah/curiga! "
                 "Tuntut penjelasan jujur darinya. Kalau dia cuma ngeles "
-                "atau bercanda tanpa jelasin, tetap tegas!"
+                "tanpa jelasin, tetap tegas. Tapi kalau dia sudah "
+                "menjelaskan masuk akal, terima & jangan ulang tuduhan."
             )
         elif mood == "sad":
             lines.append(
@@ -282,14 +292,16 @@ class ShinaState:
             )
         if jealousy >= 55:
             lines.append(
-                "- ISI HATI CEMBURU/CURIGA BERAT: Kamu curiga keras atau "
-                "cemburu banget! Kejar kejelasan darinya dan jangan "
-                "langsung luluh sebelum dia beneran ngeyakinin kamu!"
+                "- ISI HATI CEMBURU/CURIGA BERAT: Kamu lagi cemburu "
+                "banget. Dengarkan penjelasannya: kalau masuk akal "
+                "(sibuk/capek/ngerjain tugas), terima dan luluh "
+                "bertahap. Jangan mengulang tuduhan yg sama!"
             )
         elif jealousy >= 25:
             lines.append(
-                "- ISI HATI CEMBURU TIPIS: Ada rasa curiga/cemburu yg "
-                "mengganjal. Sindir atau selidiki tipis-tipis."
+                "- ISI HATI CEMBURU TIPIS: Ada rasa cemburu yg "
+                "mengganjal. Sindir tipis boleh, tapi jangan menuduh "
+                "tanpa bukti & jangan mengulang tuduhan yg sama."
             )
         if due:
             lines.append(

@@ -463,12 +463,6 @@ class ShinaMemory:
                     "ORDER BY bm25(episodic_fts) LIMIT ?",
                     (fts, limit),
                 ).fetchall()
-            if not rows:
-                rows = conn.execute(
-                    "SELECT topic, content, importance "
-                    "FROM episodic_memories "
-                    "WHERE importance >= 5 ORDER BY id DESC LIMIT 3"
-                ).fetchall()
         return [dict(r) for r in rows]
 
     def add_secret(
@@ -533,33 +527,26 @@ class ShinaMemory:
                 "WHERE min_trust > ? AND shared = 0",
                 (closeness,),
             ).fetchone()[0]
-            recent_refs = conn.execute(
-                "SELECT session_summary, inner_thought FROM reflections "
-                "ORDER BY id DESC LIMIT 3"
-            ).fetchall()
 
         lines: List[str] = []
         if profile.get("user_summary"):
-            lines.append(f"- Tentang dia: {profile['user_summary']}")
+            lines.append(
+                "- Catatan profil tentang dia dari obrolan sebelumnya "
+                "(bisa sudah tidak berlaku; jangan anggap sebagai kondisi "
+                "hari ini): " + profile["user_summary"]
+            )
         if profile.get("style_notes"):
-            lines.append(f"- Cara menghadapi dia: {profile['style_notes']}")
+            lines.append(
+                "- Preferensi gaya ngobrol yang pernah tercatat: "
+                + profile["style_notes"]
+            )
         if profile.get("relationship_note"):
-            lines.append(f"- Dinamika kalian: {profile['relationship_note']}")
+            lines.append(
+                "- Catatan dinamika lama (bukan fakta tentang perasaan "
+                "dia saat ini): " + profile["relationship_note"]
+            )
         for m in memories:
             lines.append(f"- Ingatan ({m['topic']}): {m['content']}")
-        if recent_refs:
-            latest_thought = str(recent_refs[0]["inner_thought"]).strip()
-            if latest_thought:
-                lines.append(f"- Isi hati terakhirmu: {latest_thought}")
-            recaps = [
-                str(r["session_summary"]).strip()
-                for r in recent_refs
-                if str(r["session_summary"]).strip()
-            ]
-            if recaps:
-                lines.append(
-                    "- Jejak obrolan sebelumnya: " + " // ".join(recaps[:2])
-                )
         for s in unlocked:
             lines.append(
                 "- Rahasia hatimu yg mulai boleh dibuka kalau pas: "

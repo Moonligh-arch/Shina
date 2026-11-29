@@ -1,3 +1,4 @@
+import json
 import os
 import random
 import re
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional
 
 from skills.pycairo_art import PycairoArtSkill
-
+from .world import mark_current_activity_shared
 from .llm import OllamaClient
 from .memory import MAX_SESSIONS, ShinaMemory, _safe_int
 from .persona import build_system_prompt
@@ -54,7 +55,10 @@ _BUSY_PAT = re.compile(
     r"\b(fokus\s+\w+|mau\s+(kerja|ngoding|nugas|belajar|mandi|makan|"
     r"sholat|salat|rapat|meeting|kuliah)|lanjut\s+(kerja|ngoding|"
     r"nugas)|kerja\s+dulu|ngoding\s+dulu|nugas\s+dulu|mandi\s+dulu|"
-    r"makan\s+dulu)\b",
+    r"makan\s+dulu|sedang\s+(fokus|ngerjain|mengerjakan|kerja|"
+    r"ngoding|nugas|belajar|mandi|makan|rapat|meeting|kuliah)|"
+    r"lagi\s+(ngerjain|mengerjakan|kerja|ngoding|nugas|belajar)|"
+    r"(ngerjain|mengerjakan)\s+(tugas|proyek|kerjaan))\b",
     re.IGNORECASE,
 )
 
@@ -97,6 +101,16 @@ class ShinaEngine:
         t = threading.Thread(target=fn, daemon=True)
         self._bg_threads.append(t)
         t.start()
+
+    def _trace_mood_decision(self, **entry: Any) -> None:
+        """Catat keputusan mood tanpa menyimpan isi chat atau pikiran pribadi."""
+        path = self.memory.db_path.parent / "mood_decisions.jsonl"
+        entry["logged_at"] = datetime.now().isoformat(timespec="seconds")
+        try:
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def _load_session_into_ram(
         self, session_id: int
@@ -301,27 +315,29 @@ class ShinaEngine:
             "Potongan chat terakhir:",
             convo_tail,
             "Pikirkan sendiri sebagai wanita berkarakter nyata! "
-            "Perhatikan gaya ketikan terakhir Dia (apakah abis gombal "
-            "lalu PHP? apakah ketikannya singkat/aneh/di luar seolah "
-            "lagi bareng orang lain? atau dia ninggalin pas Shina lagi "
-            "cerita tulus sampai Shina merasa sedih/sepi?).",
+            "Perhatikan konteks chat terakhir Dia: apakah dia sudah "
+            "menjelaskan sedang sibuk/capek/pusing (kalau ya, percaya "
+            "saja & jangan menuduh)? abis gombal lalu ilang? atau "
+            "ninggalin pas Shina lagi cerita tulus sampai sedih/sepi? "
+            "Ketikan singkat atau diam BUKAN bukti selingkuh.",
             "Pilih reaksi yg PALING HIDUP & bervariasi ke JSON datar:",
             "- arc: satu dari salting_panik, sedih_mellow, "
             "curiga_investigasi, marah_tegas, ngambek_manja",
             "  * salting_panik: jika abis digombalin/disayang lalu ilang",
             "  * sedih_mellow: jika Shina merasa sepi, sedih ditinggal, "
             "atau takut dia bosan/salah ngomong",
-            "  * curiga_investigasi: jika ketikan Dia mencurigakan/buru-"
-            "buru/singkat/jam rawan sehingga Shina menduga Dia lagi sama "
-            "seseorang dan menuntut penjelasan cepat!",
-            "  * marah_tegas: (khusus streak>=2 atau cemburu tinggi) "
+            "  * curiga_investigasi: HANYA jika di chat ada bukti nyata "
+            "(dia bahas/muji/dekat dgn cewek atau AI lain, atau jelas "
+            "bohong). Singkat/diam/capek/sibuk BUKAN bukti!",
+            "  * marah_tegas: (hanya jika ada bukti nyata, bukan diam) "
             "Shina beneran MARAH serius merasa disepelein/curiganya "
             "makin kuat, bukan sekadar ngambek manja!",
             "  * ngambek_manja: cemberut gengsian kangen pengen ditemenin",
             "- mood: satu dr flustered,sad,pouty,annoyed,jealous,angry",
             "- hypothesis: 1 kalimat pikiran/dugaan spesifik di kepala "
             "Shina sendiri ('Jangan-jangan dia...' atau 'Kok dia...')",
-            "- jealousy_delta: angka -2 sampai 22 (naik jika curiga)",
+            "- jealousy_delta: angka -5 sampai 6 (naik hanya jika ada "
+            "bukti nyata, selain itu 0 atau negatif)",
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": think_prompt}],
@@ -331,7 +347,7 @@ class ShinaEngine:
         arc = str((res or {}).get("arc", "")).lower().strip()
         chosen_mood = str((res or {}).get("mood", "")).lower().strip()
         hyp = str((res or {}).get("hypothesis", "")).strip()
-        j_delta = _clamp_int((res or {}).get("jealousy_delta"), -5, 25, 0)
+        j_delta = _clamp_int((res or {}).get("jealousy_delta"), -5, 6, 0)
 
         arc_to_mood = {
             "salting_panik": "flustered",
@@ -343,28 +359,18 @@ class ShinaEngine:
         if arc not in arc_to_mood:
             if streak == 1 and prev_mood == "flustered":
                 arc = "salting_panik"
-            elif j_cur >= 25 or streak == 3:
-                arc = "curiga_investigasi"
-            elif streak == 2:
-                arc = "sedih_mellow"
-            elif streak == 4:
-                arc = "marah_tegas"
             else:
                 arc = "ngambek_manja"
 
-        if chosen_mood not in VALID_MOODS or chosen_mood in {
-            "playful", "warm", "chill"
-        }:
+        if chosen_mood not in VALID_MOODS:
             chosen_mood = arc_to_mood[arc]
         if late_night and streak == 5 and chosen_mood not in {
             "angry", "jealous", "sad"
         }:
             chosen_mood = "sleepy"
 
-        if arc == "curiga_investigasi" and j_delta < 10:
-            j_delta = 14
-        elif arc == "marah_tegas" and j_delta < 8:
-            j_delta = 12
+        if arc not in {"curiga_investigasi", "marah_tegas"}:
+            j_delta = min(j_delta, 0)
 
         c_delta = -2 if arc in {"marah_tegas", "sedih_mellow"} else (
             -1 if streak >= 3 else 0
@@ -382,6 +388,16 @@ class ShinaEngine:
                 j_cur + j_delta, 0, 100, j_cur
             )
         self.state.save()
+        self._trace_mood_decision(
+            source="idle",
+            status="ok" if res else "no_result",
+            mood_before=prev_mood,
+            qwen_mood=(res or {}).get("mood"),
+            qwen_arc=(res or {}).get("arc"),
+            mood_after=chosen_mood,
+            jealousy_before=j_cur,
+            jealousy_delta=j_delta,
+        )
 
         if hyp and streak in {2, 4}:
             self.memory.add_diary_entry(
@@ -400,10 +416,10 @@ class ShinaEngine:
                 "atau apa kamu bikin dia bosan."
             ),
             "curiga_investigasi": (
-                "Instingmu CURIGA tajam membaca gelagat ketikan terakhir "
-                "dia & diamnya dia! Tegur langsung ('Sek sek, kamu lagi "
-                "sama siapa ini?!'), ungkapkan dugaanmu atas ketikannya, "
-                "dan minta dia jelasin cepat!"
+                "Ada hal nyata di chat yg bikin kamu curiga (bukan "
+                "sekadar ketikan singkat). Tanya langsung tapi tenang "
+                "soal hal itu, beri dia kesempatan menjelaskan, dan "
+                "jangan mengulang kalimat dari pesanmu sebelumnya."
             ),
             "marah_tegas": (
                 "Kamu MARAH SERIUS & tegas (BUKAN ngambek imut!). Kamu "
@@ -562,13 +578,24 @@ class ShinaEngine:
                     ]
                     sec_hint = "Rahasia kandidat: " + " | ".join(pairs)
 
+                with self.state._lock:
+                    prev_reason = str(
+                        self.state.data.get("wait_reason", "")
+                    ).strip()
+                prev_ctx = "\n".join(
+                    f"{'Dia' if m['role'] == 'user' else 'Shina'}: "
+                    f"{m['content'][:160]}"
+                    for m in self.history[-6:-2]
+                )
                 prompt = "\n".join([
                     "Kamu adalah alam bawah sadar Shina.",
                     f"Mood sebelumnya: {prev_mood} | "
                     f"Cemburu/Curiga: {prev_jealousy}/100 | "
-                    f"Mode tunggu awal: {prev_wait}",
+                    f"Mode tunggu awal: {prev_wait}"
+                    + (f" ({prev_reason})" if prev_reason else ""),
                     sec_hint,
-                    f"Dia berkata: {user_text[:260]}",
+                    ("Chat sebelumnya:\n" + prev_ctx) if prev_ctx else "",
+                    f"Dia berkata: {user_text[:700]}",
                     f"Shina menjawab: {reply[:260]}",
                     "Analisis ke JSON datar (isi string kosong "
                     "jika cuma basa-basi):",
@@ -576,27 +603,39 @@ class ShinaEngine:
                     "sad,pouty,annoyed,jealous,angry,sleepy "
                     "(flustered=salting digombal; sad=sedih/terluka; "
                     "angry=marah tegas krn curiga/dibohongi/disepelekan, "
-                    "jangan langsung hilang kalau dia belum jelasin!)",
+                    "jangan langsung hilang kalau dia belum jelasin!). "
+                    "Jangan pertahankan sedih/cemburu tanpa pemicu yang "
+                    "masih berlaku; perhatian, candaan, atau penjelasan "
+                    "yang meyakinkan boleh membuatmu perlahan hangat lagi.",
                     "- wait_mode: satu dr ngilang, pamit_sibuk, "
-                    "pamit_tidur (pilih pamit_sibuk jika Dia pamit "
-                    "mau kerja/ngoding/nugas/mandi/makan/fokus urusan; "
+                    "pamit_tidur (pilih pamit_sibuk jika Dia pamit ATAU "
+                    "menjelaskan sedang sibuk kerja/ngoding/nugas/proyek/"
+                    "mandi/makan/fokus urusan, walau tanpa kata pamit; "
                     "pamit_tidur jika Dia pamit mau tidur; selain itu "
-                    "pilih ngilang)",
-                    "- wait_reason: alasan pamit singkat (2-4 kata) "
+                    "pilih ngilang). Jika mode tunggu awal sudah "
+                    "pamit_sibuk, PERTAHANKAN: chat pendek atau keluhan "
+                    "capek/pusing BUKAN tanda urusannya selesai",
+                    "- wait_reason: alasan sibuk singkat (2-4 kata) "
                     "jika pamit_sibuk, selain itu kosong",
+                    "- urusan_selesai: true HANYA jika Dia jelas bilang "
+                    "urusannya sudah kelar / sudah balik santai, "
+                    "selain itu false",
                     "- energy_delta: angka -6 sampai 4",
                     "- closeness_delta: angka -3 sampai 3",
                     "- jealousy_delta: angka -25 sampai 40 "
-                    "(naik +20..+40 jika bahas cewek/AI lain atau gelagat "
-                    "bohong/mencurigakan; turun -10..-25 jika dia jujur "
-                    "jelasin & nenangin Shina)",
+                    "(naik +20..+40 HANYA jika dia bahas cewek/AI lain "
+                    "atau jelas bohong; chat pendek/capek/sibuk BUKAN "
+                    "alasan, isi 0 atau negatif; turun -10..-25 jika dia "
+                    "jujur jelasin & nenangin Shina)",
                     "- shared_secret: kode title rahasia kandidat HANYA "
                     "jika balasan Shina jelas membocorkannya",
                     "- new_secret_title: kode snake_case singkat jika "
                     "muncul rahasia/perasaan terpendam baru, atau kosong",
                     "- new_secret_content: 1 kalimat rahasia baru "
                     "('Aku...') jika ada, atau kosong",
-                    "- user_fact: fakta/kabar/kesibukan/kesukaan dia",
+                    "- user_fact: hanya fakta stabil yang dia nyatakan "
+                    "jelas; jangan simpan dugaan Shina atau kondisi "
+                    "sementara seperti capek, ngantuk, pusing, atau mood",
                     "- style_tip: cara ngobrol yg bikin dia nyaman",
                     "- relationship_note: 1 kalimat suasana hubungan",
                     "- mem_topic: topik singkat (2-4 kata) jika penting",
@@ -605,22 +644,39 @@ class ShinaEngine:
                     "- inner_thought: 1 kalimat jujur isi hati Shina",
                     "- fulfilled_today: true jika janji ditepati",
                     "- deferred_obj: isi jika Shina nolak krn ngantuk",
+                    "- world_activity_shared: true hanya jika balasan "
+                    "Shina benar-benar menceritakan kegiatan agenda hari "
+                    "ini; selain itu false",
                 ])
                 res = self.llm.chat_json(
                     [{"role": "user", "content": prompt}],
-                    {"num_ctx": 2048, "num_predict": 380},
+                    {"num_ctx": 3072, "num_predict": 380},
                 )
                 if not res:
+                    self._trace_mood_decision(
+                        source="chat", status="no_result", mood_before=prev_mood
+                    )
                     return
+                if res.get("world_activity_shared") is True:
+                    mark_current_activity_shared(now)
                 with self.state._lock:
                     m = str(res.get("mood", "")).lower().strip()
                     if m in VALID_MOODS:
                         self.state.data["mood"] = m
                     wm = str(res.get("wait_mode", "")).lower().strip()
+                    if (
+                        prev_wait == "pamit_sibuk"
+                        and wm == "ngilang"
+                        and res.get("urusan_selesai") is not True
+                    ):
+                        wm = "pamit_sibuk"
                     if wm in VALID_WAIT_MODES:
                         self.state.data["wait_mode"] = wm
                         self.state.data["wait_reason"] = (
-                            str(res.get("wait_reason", "")).strip()[:60]
+                            (
+                                str(res.get("wait_reason", "")).strip()[:60]
+                                or prev_reason
+                            )
                             if wm == "pamit_sibuk"
                             else ""
                         )
@@ -641,15 +697,16 @@ class ShinaEngine:
                     self.state.data["closeness"] = new_c
                     new_j = _clamp_int(j_cur + jd, 0, 100, 0)
                     self.state.data["jealousy"] = new_j
-                    if new_j >= 35 and self.state.data["mood"] not in {
+                    if new_j >= 55 and self.state.data["mood"] not in {
                         "jealous", "annoyed", "angry"
                     }:
                         self.state.data["mood"] = "jealous"
                     elif (
-                        new_j < 15
+                        new_j < 25
                         and self.state.data["mood"] == "jealous"
                     ):
                         self.state.data["mood"] = "warm"
+                    mood_after = self.state.data.get("mood", "")
 
                     thought = str(res.get("inner_thought", "")).strip()
                     if thought:
@@ -677,6 +734,16 @@ class ShinaEngine:
                             ),
                         })
                 self.state.save()
+                self._trace_mood_decision(
+                    source="chat",
+                    status="ok",
+                    mood_before=prev_mood,
+                    qwen_mood=res.get("mood"),
+                    mood_after=mood_after,
+                    jealousy_before=j_cur,
+                    jealousy_delta=jd,
+                    jealousy_after=new_j,
+                )
 
                 sh_sec = str(res.get("shared_secret", "")).strip()
                 valid_titles = {s["title"].lower() for s in unlocked}
@@ -734,9 +801,16 @@ class ShinaEngine:
 
         quick_wm = _quick_detect_wait_mode(user_text)
         with self.state._lock:
-            self.state.data["wait_mode"] = quick_wm or "ngilang"
-            if not quick_wm:
+            current_wm = self.state.data.get("wait_mode", "ngilang")
+
+            if quick_wm:
+                self.state.data["wait_mode"] = quick_wm
+                if quick_wm != "pamit_sibuk":
+                    self.state.data["wait_reason"] = ""
+            elif current_wm != "pamit_sibuk":
+                self.state.data["wait_mode"] = "ngilang"
                 self.state.data["wait_reason"] = ""
+
             closeness = int(self.state.data.get("closeness", 45))
         self.state.save()
 
