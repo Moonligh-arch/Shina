@@ -1,4 +1,5 @@
-#  Shina — Local Living AI Companion
+#  DAVA GAY
+
 
 **Shina** adalah pendamping AI lokal (*Local AI Companion*) yang berjalan sepenuhnya di perangkat sendiri di atas **Ollama (`qwen3.5:4b`)**, **SQLite3 (`WAL` + `FTS5`)**, **PySide6**, dan **Pycairo**.
 
