@@ -1,6 +1,7 @@
+import random
 import threading
 from datetime import datetime
-from typing import Optional, Set
+from typing import Iterable, Optional, Set
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from shina_core.engine import ShinaEngine
+from shina_core.llm import CancelToken
 from .avatar_canvas import AvatarCanvas
 from .chat_view import ChatView
 from .gallery_view import GalleryView
@@ -37,6 +39,7 @@ def _short_date(iso_str: str) -> str:
 
 class StreamWorker(QObject):
     idle_bubble_ready = Signal(str)
+    next_bubble_ready = Signal()
     chunk_ready = Signal(str)
     finished_turn = Signal(int, str, str)
 
@@ -45,17 +48,25 @@ class StreamWorker(QObject):
         engine: ShinaEngine,
         text: str = "",
         idle_mode: bool = False,
+        bubble_delay_range: Optional[tuple[float, float]] = None,
+        max_bubbles: int = 10,
     ) -> None:
         super().__init__()
         self._engine = engine
         self._text = text
         self._idle_mode = idle_mode
-        self._cancelled = threading.Event()
+        self._bubble_delay_range = bubble_delay_range
+        self._max_bubbles = max(1, int(max_bubbles))
+        self._cancel_token = CancelToken()
         self._thread = threading.Thread(
             target=self._run,
             name="ShinaStreamWorker",
             daemon=True,
         )
+
+    @property
+    def is_idle(self) -> bool:
+        return self._idle_mode
 
     def start(self) -> None:
         _ACTIVE_WORKERS.add(self)
@@ -65,53 +76,127 @@ class StreamWorker(QObject):
         return self._thread.is_alive()
 
     def cancel(self, timeout: float = 0.8) -> None:
-        self._cancelled.set()
+        self._cancel_token.cancel()
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
+
+    def _pump_stream_bubbles(
+        self, stream: Iterable[str], is_idle: bool
+    ) -> bool:
+        """Alirkan token ke UI sambil memecah \\n\\n menjadi maks 3 gelembung berjeda."""
+        pending = ""
+        bubble_idx = 0
+        waiting_next = False
+        idle_opened = False
+        has_emitted_in_bubble = False
+
+        def emit_text(text: str) -> None:
+            nonlocal idle_opened, has_emitted_in_bubble
+            if not text:
+                return
+            if is_idle and not idle_opened:
+                if not text.strip():
+                    return
+                idle_opened = True
+                self.idle_bubble_ready.emit(self._engine.get_badge())
+            self.chunk_ready.emit(text)
+            if text.strip():
+                has_emitted_in_bubble = True
+
+        def open_next_bubble() -> bool:
+            nonlocal bubble_idx, waiting_next, has_emitted_in_bubble
+            lo, hi = self._bubble_delay_range or getattr(
+                self._engine, "last_bubble_delay_range", (0.55, 0.85)
+            )
+            delay = random.uniform(lo, hi) if hi > 0 else 0.0
+            if delay > 0 and self._cancel_token.wait(delay):
+                return False
+            self.next_bubble_ready.emit()
+            bubble_idx += 1
+            waiting_next = False
+            has_emitted_in_bubble = False
+            return True
+
+        for tok in stream:
+            if self._cancel_token.is_set():
+                return False
+            pending += tok
+
+            while pending:
+                if waiting_next:
+                    if not pending.strip():
+                        pending = ""
+                        break
+                    pending = pending.lstrip()
+                    if not open_next_bubble():
+                        return False
+
+                if bubble_idx < (self._max_bubbles - 1) and "\n\n" in pending:
+                    before, after = pending.split("\n\n", 1)
+                    if not has_emitted_in_bubble and not before.strip():
+                        pending = after.lstrip()
+                        continue
+                    emit_text(before.rstrip())
+                    has_emitted_in_bubble = False
+                    waiting_next = True
+                    pending = after.lstrip()
+                    continue
+
+                if bubble_idx < (self._max_bubbles - 1) and pending.endswith("\n"):
+                    head = pending[:-1]
+                    if head and (has_emitted_in_bubble or head.strip()):
+                        emit_text(head)
+                    pending = "\n"
+                    break
+
+                if not has_emitted_in_bubble:
+                    if not pending.strip():
+                        break
+                    pending = pending.lstrip("\n")
+                emit_text(pending)
+                pending = ""
+
+        if self._cancel_token.is_set():
+            return False
+        if pending.strip():
+            if waiting_next and not open_next_bubble():
+                return False
+            emit_text(pending.strip() if waiting_next else pending.rstrip())
+        return True
 
     def _run(self) -> None:
         try:
             if self._idle_mode:
-                stream = self._engine.idle_followup_stream()
-                started = False
+                stream = self._engine.idle_followup_stream(
+                    cancel_token=self._cancel_token
+                )
                 try:
-                    for tok in stream:
-                        if self._cancelled.is_set():
-                            break
-                        if not started:
-                            started = True
-                            self.idle_bubble_ready.emit(
-                                self._engine.get_badge()
-                            )
-                        self.chunk_ready.emit(tok)
+                    ok = self._pump_stream_bubbles(stream, is_idle=True)
                 finally:
                     stream.close()
-                if not self._cancelled.is_set():
+                if ok and not self._cancel_token.is_set():
                     self.finished_turn.emit(0, "", "")
                 return
 
             def on_st(s: str) -> None:
-                if not self._cancelled.is_set():
+                if not self._cancel_token.is_set():
                     self.chunk_ready.emit(s)
 
             stream = self._engine.chat_stream(
                 self._text, on_status=on_st
             )
             try:
-                for tok in stream:
-                    if self._cancelled.is_set():
-                        break
-                    self.chunk_ready.emit(tok)
+                ok = self._pump_stream_bubbles(stream, is_idle=False)
             finally:
                 stream.close()
 
-            if self._cancelled.is_set():
+            if not ok or self._cancel_token.is_set():
                 return
             art_id = int(self._engine.last_artwork_id or 0)
             art_title = self._engine.last_artwork_title
             self.finished_turn.emit(art_id, art_title, "")
         except Exception as exc:
-            if not self._cancelled.is_set():
+            if not self._cancel_token.is_set():
                 self.finished_turn.emit(0, "", str(exc))
         finally:
             _ACTIVE_WORKERS.discard(self)
@@ -125,7 +210,7 @@ class MainWindow(QMainWindow):
         self.engine = engine or ShinaEngine()
         self._worker: Optional[StreamWorker] = None
         self._idle_bubble_open: bool = False
-        self.setWindowTitle("Shina")
+        self.setWindowTitle("Yumina Shina")
         self.resize(980, 640)
         self.setMinimumSize(780, 500)
         self._build_ui()
@@ -242,7 +327,7 @@ class MainWindow(QMainWindow):
         blay.setSpacing(10)
 
         self.inp = QLineEdit()
-        self.inp.setPlaceholderText("Ketik pesan ke Shina...")
+        self.inp.setPlaceholderText("Ketik pesan ke Yumina Shina...")
         self.inp.setStyleSheet(
             "QLineEdit {"
             " background: #1b2032; color: #f2f5ff;"
@@ -289,11 +374,46 @@ class MainWindow(QMainWindow):
         if delay_ms > 0:
             self._idle_timer.start(delay_ms)
 
-    def _on_user_typing(self, txt: str) -> None:
-        if not txt.strip() or not self._idle_timer.isActive():
+    def _preempt_idle_worker(self) -> None:
+        if not (
+            self._worker
+            and self._worker.isRunning()
+            and self._worker.is_idle
+        ):
             return
-        if self._idle_timer.remainingTime() < 25000:
-            self._idle_timer.start(25000)
+        worker = self._worker
+        self._worker = None
+        for sig in (
+            worker.idle_bubble_ready,
+            worker.next_bubble_ready,
+            worker.chunk_ready,
+            worker.finished_turn,
+        ):
+            try:
+                sig.disconnect()
+            except RuntimeError:
+                pass
+        worker.cancel(timeout=0.5)
+        if self._idle_bubble_open:
+            self.chat.discard_open_shina_bubbles()
+            self._idle_bubble_open = False
+        self._set_busy(False)
+        self._sync_avatar()
+
+    def _on_user_typing(self, txt: str) -> None:
+        if txt.strip():
+            if (
+                self._worker
+                and self._worker.isRunning()
+                and self._worker.is_idle
+                and not self._idle_bubble_open
+            ):
+                self._preempt_idle_worker()
+            if (
+                self._idle_timer.isActive()
+                and self._idle_timer.remainingTime() < 25000
+            ):
+                self._idle_timer.start(25000)
 
     def _on_idle_timeout(self) -> None:
         if self._worker and self._worker.isRunning():
@@ -313,12 +433,15 @@ class MainWindow(QMainWindow):
             return
 
         self._idle_bubble_open = False
-        self._set_busy(True)
+        self._set_busy(True, lock_input=False)
         self._worker = StreamWorker(
             self.engine, "", idle_mode=True
         )
         self._worker.idle_bubble_ready.connect(
             self._on_idle_bubble_ready
+        )
+        self._worker.next_bubble_ready.connect(
+            self._on_next_bubble_ready
         )
         self._worker.chunk_ready.connect(
             self.chat.append_shina_token
@@ -330,6 +453,12 @@ class MainWindow(QMainWindow):
         self._idle_bubble_open = True
         self._sync_avatar()
         self.chat.start_shina_bubble(badge)
+
+    def _on_next_bubble_ready(self) -> None:
+        if self._idle_bubble_open:
+            self.chat.start_shina_bubble(
+                self.engine.get_badge(), continuation=True
+            )
 
     def _apply_gallery_btn_style(self, active: bool) -> None:
         if active:
@@ -354,7 +483,7 @@ class MainWindow(QMainWindow):
     def _refresh_header_title(self) -> None:
         in_gallery = self.stack.currentIndex() == 1
         if in_gallery:
-            self.lbl_title.setText("Koleksi Karya Shina")
+            self.lbl_title.setText("Koleksi Karya Yumina Shina")
             return
         sess = self.engine.memory.get_session(
             self.engine.current_session_id
@@ -381,7 +510,11 @@ class MainWindow(QMainWindow):
         self._refresh_header_title()
 
     def _show_history_menu(self) -> None:
-        if self._worker and self._worker.isRunning():
+        if (
+            self._worker
+            and self._worker.isRunning()
+            and not self._worker.is_idle
+        ):
             return
         menu = QMenu(self)
         menu.setStyleSheet(
@@ -433,7 +566,10 @@ class MainWindow(QMainWindow):
 
     def _on_switch_session(self, session_id: int) -> None:
         if self._worker and self._worker.isRunning():
-            return
+            if self._worker.is_idle:
+                self._preempt_idle_worker()
+            else:
+                return
         msgs = self.engine.switch_session(session_id)
         self.stack.setCurrentIndex(0)
         self.chat.load_messages(msgs, self.engine.get_badge())
@@ -474,26 +610,30 @@ class MainWindow(QMainWindow):
             self.engine.format_now(),
         )
 
-    def _set_busy(self, busy: bool) -> None:
-        self.inp.setEnabled(not busy)
-        self.btn_send.setEnabled(not busy)
-        self.btn_new.setEnabled(not busy)
-        self.btn_history.setEnabled(not busy)
-        if busy:
-            self.inp.setPlaceholderText("Shina lagi mengetik...")
+    def _set_busy(self, busy: bool, lock_input: bool = True) -> None:
+        locked = busy and lock_input
+        self.inp.setEnabled(not locked)
+        self.btn_send.setEnabled(not locked)
+        self.btn_new.setEnabled(not locked)
+        self.btn_history.setEnabled(not locked)
+        if locked:
+            self.inp.setPlaceholderText("Yumina Shina lagi mengetik...")
         else:
-            self.inp.setPlaceholderText("Ketik pesan ke Shina...")
-            if self.stack.currentIndex() == 0:
+            self.inp.setPlaceholderText("Ketik pesan ke Yumina Shina...")
+            if not busy and self.stack.currentIndex() == 0:
                 self.inp.setFocus()
 
     def _on_new_session(self) -> None:
         if self._worker and self._worker.isRunning():
-            return
+            if self._worker.is_idle:
+                self._preempt_idle_worker()
+            else:
+                return
         self.engine.new_session()
         self.stack.setCurrentIndex(0)
         self.chat.clear_bubbles()
         self.chat.add_notice(
-            "Obrolan baru dimulai — ingatan & hati Shina tetap nyambung"
+            "Obrolan baru dimulai — ingatan & hati Yumina Shina tetap nyambung"
         )
         self._refresh_artworks_badge()
         self._refresh_header_title()
@@ -503,7 +643,10 @@ class MainWindow(QMainWindow):
 
     def _on_send(self) -> None:
         if self._worker and self._worker.isRunning():
-            return
+            if self._worker.is_idle:
+                self._preempt_idle_worker()
+            else:
+                return
         txt = self.inp.text().strip()
         if not txt:
             return
@@ -516,10 +659,13 @@ class MainWindow(QMainWindow):
         self._sync_avatar()
         self.chat.start_shina_bubble(self.engine.get_badge())
         self._idle_bubble_open = True
-        self._set_busy(True)
+        self._set_busy(True, lock_input=True)
 
         self._worker = StreamWorker(
             self.engine, txt, idle_mode=False
+        )
+        self._worker.next_bubble_ready.connect(
+            self._on_next_bubble_ready
         )
         self._worker.chunk_ready.connect(
             self.chat.append_shina_token
@@ -539,6 +685,7 @@ class MainWindow(QMainWindow):
                 artwork_id=art_id if art_id > 0 else None,
                 artwork_title=art_title,
             )
+        self._worker = None
         self._idle_bubble_open = False
         self._set_busy(False)
         self._refresh_artworks_badge()
@@ -551,12 +698,16 @@ class MainWindow(QMainWindow):
         self._idle_timer.stop()
         self.avatar.hide()
         if self._worker and self._worker.isRunning():
-            try:
-                self._worker.idle_bubble_ready.disconnect()
-                self._worker.chunk_ready.disconnect()
-                self._worker.finished_turn.disconnect()
-            except RuntimeError:
-                pass
+            for sig in (
+                self._worker.idle_bubble_ready,
+                self._worker.next_bubble_ready,
+                self._worker.chunk_ready,
+                self._worker.finished_turn,
+            ):
+                try:
+                    sig.disconnect()
+                except RuntimeError:
+                    pass
             self._worker.cancel(timeout=0.8)
         self.engine.shutdown(timeout=1.5)
         super().closeEvent(event)

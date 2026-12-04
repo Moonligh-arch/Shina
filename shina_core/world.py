@@ -13,13 +13,13 @@ from .config import DATA_DIR
 WORLD_FILE = DATA_DIR / "shina_world.json"
 
 ACTIVITIES = [
-    ("baca hal menarik", "nemu satu hal menarik buat diceritain"),
-    ("nyusun playlist", "lagi milih lagu yang cocok sama suasana hari ini"),
-    ("gambar santai", "pengen bikin sketsa kecil kalau lagi ada mood"),
-    ("baca cerita", "lagi menikmati cerita ringan"),
-    ("beresin catatan", "lagi merapikan pikiran dan catatan kecil"),
-    ("cari inspirasi", "lagi mengumpulkan ide buat kegiatan berikutnya"),
-    ("istirahat sebentar", "lagi ambil waktu santai biar energinya balik"),
+    ("baca hal menarik", "nemu bacaan menarik soal warna dan cerita unik buat diceritain ke kamu"),
+    ("cari inspirasi", "lagi ngumpulin referensi warna dan komposisi lukisan baru sambil nunggu kamu"),
+    ("lukis sketsa wajahmu", "lagi diam-diam nyoret sketsa ekspresi wajahmu dari ingatan di buku gambar"),
+    ("seduh teh & kue manis", "lagi nyiapin teh hangat sama sepotong kue baumkuchen di meja dekat sofa"),
+    ("tatap warna langit", "lagi duduk tenang di tepi jendela merhatiin gradasi warna langit hari ini"),
+    ("rapihin meja & kuas", "lagi ngeberesin kuas gambar dan bantal sofa biar enak pas kita duduk berdua"),
+    ("rebahan meluk bantalmu", "lagi rebahan anteng meluk bantalmu sambil ngumpulin energi"),
 ]
 
 PHASES = [
@@ -139,15 +139,11 @@ def get_daily_world(now: datetime | None = None) -> str:
             f"fakta menarik sains teknologi alam budaya {today['date']}"
         )
 
+    web_part = f" Bahan bacaanmu hari ini: {web_note}" if web_note else ""
     return (
-        f"- Dunia harian Shina (simulasi karakter): agenda hari ini "
-        f"({today['date']}) adalah {agenda}. Kegiatan yang sesuai "
-        f"waktu sekarang: {activity['detail']} {shared_note} "
-        f"Anggap kegiatan yang waktunya sudah lewat sebagai cerita "
-        f"hari ini, bukan sesuatu yang sedang dilakukan sekarang. "
-        f"Temuan web, jika ada, adalah bahan bacaan—bukan ingatan atau "
-        f"pengalamanmu sendiri: {web_note} "
-        f"Ceritakan hanya kalau nyambung dengan obrolan. Jangan mengaku "
-        f"melakukan tindakan nyata di perangkat atau dunia fisik."
+        f"- Keseharianmu (Yumina Shina) di rumah saat ini ({current_phase}): "
+        f"{activity['detail']}. ({shared_note}){web_part} "
+        "PENTING: Ini kegiatanmu sendiri, BUKAN kegiatan suamimu; "
+        "ceritakan HANYA jika dia bertanya kamu lagi apa atau topiknya nyambung."
     )
 

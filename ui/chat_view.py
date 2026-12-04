@@ -14,6 +14,18 @@ from PySide6.QtWidgets import (
 )
 
 
+def split_chat_bubbles(text: str, max_bubbles: int = 10) -> List[str]:
+    """Memecah teks ber-baris kosong (\\n\\n) menjadi maksimal 10 gelembung rapi."""
+    parts = [p.strip() for p in text.split("\n\n") if p.strip()]
+    if not parts:
+        return []
+    if len(parts) <= max_bubbles:
+        return parts
+    head = parts[: max_bubbles - 1]
+    tail = "\n\n".join(parts[max_bubbles - 1 :])
+    return head + [tail]
+
+
 class ChatView(QScrollArea):
     open_artwork_requested = Signal(int)
 
@@ -36,6 +48,7 @@ class ChatView(QScrollArea):
         self._cur_label: Optional[QLabel] = None
         self._cur_box: Optional[QVBoxLayout] = None
         self._cur_buf: str = ""
+        self._turn_rows: List[QHBoxLayout] = []
 
     def _scroll_bottom(self) -> None:
         QTimer.singleShot(
@@ -75,7 +88,9 @@ class ChatView(QScrollArea):
         self._vbox.insertLayout(self._vbox.count() - 1, row)
         self._scroll_bottom()
 
-    def start_shina_bubble(self, badge: str) -> None:
+    def start_shina_bubble(
+        self, badge: str, continuation: bool = False
+    ) -> None:
         row = QHBoxLayout()
         card = QFrame()
         card.setMaximumWidth(490)
@@ -94,12 +109,16 @@ class ChatView(QScrollArea):
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(6)
 
-        hdr = QLabel(f"Shina  •  {badge}")
-        hdr.setStyleSheet(
-            "color: #ff8fab; font-size: 11px; font-weight: 600;"
-            " border: none; background: none;"
-        )
-        lay.addWidget(hdr)
+        if not continuation:
+            self._turn_rows = [row]
+            hdr = QLabel(f"Yumina Shina  •  {badge}")
+            hdr.setStyleSheet(
+                "color: #ff8fab; font-size: 11px; font-weight: 600;"
+                " border: none; background: none;"
+            )
+            lay.addWidget(hdr)
+        else:
+            self._turn_rows.append(row)
 
         body = QLabel("...")
         body.setWordWrap(True)
@@ -127,6 +146,19 @@ class ChatView(QScrollArea):
         self._cur_buf += token
         self._cur_label.setText(self._cur_buf.strip() or "...")
         self._scroll_bottom()
+
+    def discard_open_shina_bubbles(self) -> None:
+        for row in self._turn_rows:
+            self._vbox.removeItem(row)
+            while row.count():
+                sub = row.takeAt(0)
+                if sub.widget():
+                    sub.widget().deleteLater()
+            row.deleteLater()
+        self._turn_rows = []
+        self._cur_label = None
+        self._cur_box = None
+        self._cur_buf = ""
 
     def _attach_artwork_chip(
         self,
@@ -168,6 +200,7 @@ class ChatView(QScrollArea):
             )
         self._cur_label = None
         self._cur_box = None
+        self._turn_rows = []
         self._scroll_bottom()
 
     def load_messages(
@@ -183,17 +216,22 @@ class ChatView(QScrollArea):
                 self.add_user_bubble(content)
             elif role == "assistant":
                 badge = str(msg.get("badge") or fallback_badge)
-                self.start_shina_bubble(badge)
-                self.append_shina_token(content)
+                bubbles = split_chat_bubbles(content)
                 art_id = msg.get("artwork_id")
                 art_path = msg.get("artwork_path")
                 has_valid_art = bool(
                     art_id and art_path and Path(str(art_path)).exists()
                 )
-                self.finish_shina_bubble(
-                    artwork_id=int(art_id) if has_valid_art else None,
-                    artwork_title=str(msg.get("artwork_title") or ""),
-                )
+                art_title = str(msg.get("artwork_title") or "")
+                last_idx = len(bubbles) - 1
+                for idx, chunk in enumerate(bubbles):
+                    self.start_shina_bubble(badge, continuation=(idx > 0))
+                    self.append_shina_token(chunk)
+                    if idx == last_idx:
+                        self.finish_shina_bubble(
+                            artwork_id=int(art_id) if has_valid_art else None,
+                            artwork_title=art_title,
+                        )
         self._scroll_bottom()
 
     def add_notice(self, text: str) -> None:
@@ -209,6 +247,7 @@ class ChatView(QScrollArea):
         self._cur_label = None
         self._cur_box = None
         self._cur_buf = ""
+        self._turn_rows = []
         while self._vbox.count() > 1:
             item = self._vbox.takeAt(0)
             if item.widget():

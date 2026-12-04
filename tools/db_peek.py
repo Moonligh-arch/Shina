@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Skrip developer untuk mengintip isi database & state Shina."""
+"""Skrip developer untuk mengintip isi database & state Yumina Shina."""
 
 import sqlite3
 
@@ -31,6 +31,13 @@ for r in conn.execute(q_sess):
         f"- [#{r['id']}] {r['title']} "
         f"({r['cnt']} pesan, update: {r['updated_at']})"
     )
+
+print("\n=== CONVERSATION ARCHIVE (PERMANENT) ===")
+for r in conn.execute(
+    "SELECT curation_status, COUNT(*) AS cnt "
+    "FROM conversation_archive GROUP BY curation_status"
+):
+    print(f"- status={r['curation_status']}: {r['cnt']} pesan")
 
 print("\n=== ARTWORKS VAULT ===")
 q_art = "SELECT id, title, mood, created_at, file_path FROM artworks ORDER BY id DESC"

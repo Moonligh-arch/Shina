@@ -53,7 +53,7 @@ class ArtworkPreviewDialog(QDialog):
         self._item = item
         self._art_id = int(item["id"])
         self._svg_path = Path(item["file_path"])
-        self.setWindowTitle(f"Karya Shina — {item['title']}")
+        self.setWindowTitle(f"Karya Yumina Shina — {item['title']}")
         self.setModal(True)
         self.setStyleSheet("background: #121522; color: #eef2ff;")
         self.setMinimumWidth(520)
@@ -146,7 +146,7 @@ class ArtworkPreviewDialog(QDialog):
             return
         dest, _ = QFileDialog.getSaveFileName(
             self,
-            "Simpan Karya SVG Shina",
+            "Simpan Karya SVG Yumina Shina",
             self._svg_path.name,
             "SVG Vector (*.svg)",
         )
@@ -157,7 +157,7 @@ class ArtworkPreviewDialog(QDialog):
         ans = QMessageBox.question(
             self,
             "Hapus Karya",
-            "Yakin mau menghapus gambar ini dari koleksi karya Shina?",
+            "Yakin mau menghapus gambar ini dari koleksi karya Yumina Shina?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -185,7 +185,7 @@ class GalleryView(QScrollArea):
         self._root.setSpacing(14)
 
         hdr = QLabel(
-            "Semua gambar buatan Shina tersimpan rapi di sini. "
+            "Semua gambar buatan Yumina Shina tersimpan rapi di sini. "
             "Klik kartu untuk melihat ukuran penuh."
         )
         hdr.setWordWrap(True)
@@ -223,7 +223,7 @@ class GalleryView(QScrollArea):
             elay.setContentsMargins(24, 36, 24, 36)
             lbl = QLabel(
                 "🎨 Wadah karya masih kosong.\n"
-                "Coba ajak Shina menggambar sesuatu saat mood-nya lagi ceria!"
+                "Coba ajak Yumina Shina menggambar sesuatu saat mood-nya lagi ceria!"
             )
             lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lbl.setStyleSheet(

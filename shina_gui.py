@@ -8,7 +8,7 @@ from ui.main_window import MainWindow
 
 def main() -> None:
     app = QApplication(sys.argv)
-    app.setApplicationName("Shina")
+    app.setApplicationName("Yumina Shina")
     win = MainWindow()
 
     closing = False

@@ -1,5 +1,6 @@
 """Memori 3-lapis Shina + Sesi Obrolan (Maks 5) + Koleksi Karya."""
 
+import json
 import re
 import sqlite3
 import threading
@@ -77,6 +78,27 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     FOREIGN KEY(session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE,
     FOREIGN KEY(artwork_id) REFERENCES artworks(id) ON DELETE SET NULL
 );
+
+CREATE TABLE IF NOT EXISTS conversation_archive (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    session_title TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'chat',
+    content TEXT NOT NULL,
+    corrected_content TEXT NOT NULL DEFAULT '',
+    badge TEXT NOT NULL DEFAULT '',
+    artwork_id INTEGER,
+    context_json TEXT NOT NULL DEFAULT '{}',
+    curation_status TEXT NOT NULL DEFAULT 'raw',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_conv_archive_session
+    ON conversation_archive(session_id, id);
+CREATE INDEX IF NOT EXISTS idx_conv_archive_curation
+    ON conversation_archive(curation_status);
+
 """
 
 STARTER_SECRETS = [
@@ -98,13 +120,32 @@ STARTER_SECRETS = [
 ]
 
 
+_FTS_STOPWORDS = {
+    "aku", "saya", "kamu", "kau", "dia", "kita", "kami", "mereka",
+    "yum", "yumina", "shina", "shin", "mina", "hina", "ayang", "sayang",
+    "yang", "dan", "atau", "tapi", "kalau", "kalo", "jadi", "buat",
+    "untuk", "dari", "sama", "dengan", "lagi", "udah", "sudah", "belum",
+    "masih", "bisa", "mau", "ingin", "akan", "ada", "tidak", "nggak",
+    "gak", "bukan", "jangan", "aja", "saja", "kok", "sih", "dong",
+    "deh", "kan", "nih", "tuh", "itu", "ini", "situ", "sini", "sana",
+    "apa", "siapa", "kapan", "dimana", "gimana", "bagaimana", "kenapa",
+    "mengapa", "ngapain", "halo", "hai", "pagi", "siang", "sore",
+    "malam", "hmm", "hmmm", "hmmmm", "banget", "lebih", "paling",
+    "cuma", "hanya", "terus", "lalu", "baru", "tadi", "nanti", "besok",
+    "kemarin", "sekarang", "hari", "aman", "enak", "enaknya", "btw",
+}
+_PLACEHOLDER_VALS = {"", "none", "null", "nil", "-", "tidak ada", "kosong", "n/a"}
+
+
 def _fts_query(text: str) -> str:
     tokens = [
-        t for t in re.findall(r"[a-zA-Z0-9_]+", text.lower()) if len(t) >= 2
+        t
+        for t in re.findall(r"[a-zA-Z0-9_]+", text.lower())
+        if len(t) >= 4 and t not in _FTS_STOPWORDS
     ]
     if not tokens:
         return ""
-    return " OR ".join(f'"{t}"' for t in tokens[:8])
+    return " OR ".join(f'"{t}"' for t in tokens[:6])
 
 
 def _safe_int(val: Any, default: int) -> int:
@@ -147,6 +188,21 @@ class ShinaMemory:
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            arch_cnt = conn.execute(
+                "SELECT COUNT(*) FROM conversation_archive"
+            ).fetchone()[0]
+            if arch_cnt == 0:
+                conn.execute(
+                    "INSERT INTO conversation_archive("
+                    "session_id, session_title, role, source, content, "
+                    "badge, artwork_id, created_at"
+                    ") "
+                    "SELECT m.session_id, COALESCE(s.title, ''), m.role, "
+                    "'chat', m.content, m.badge, m.artwork_id, m.created_at "
+                    "FROM chat_messages m "
+                    "LEFT JOIN chat_sessions s ON s.id = m.session_id "
+                    "ORDER BY m.id ASC"
+                )
             if conn.execute("SELECT COUNT(*) FROM secrets").fetchone()[0] == 0:
                 conn.executemany(
                     "INSERT INTO secrets(title, content, min_trust, created_at) "
@@ -275,6 +331,8 @@ class ShinaMemory:
         content: str,
         badge: str = "",
         artwork_id: Optional[int] = None,
+        source: str = "chat",
+        context_snapshot: Optional[Dict[str, Any]] = None,
     ) -> int:
         clean = content.strip()
         if not clean:
@@ -296,21 +354,44 @@ class ShinaMemory:
             else:
                 cur_title = str(sess["title"])
 
+            new_title = (
+                _make_session_title(clean)
+                if role == "user" and cur_title == "Obrolan Baru"
+                else cur_title
+            )
             cur = conn.execute(
                 "INSERT INTO chat_messages"
                 "(session_id, role, content, badge, artwork_id, created_at) "
                 "VALUES(?,?,?,?,?,?)",
                 (session_id, role, clean, badge, artwork_id, now),
             )
-            new_title = (
-                _make_session_title(clean)
-                if role == "user" and cur_title == "Obrolan Baru"
-                else cur_title
-            )
             conn.execute(
                 "UPDATE chat_sessions "
                 "SET title = ?, reflected = 0, updated_at = ? WHERE id = ?",
                 (new_title, now, session_id),
+            )
+            src_clean = source if source in {"chat", "idle"} else "chat"
+            ctx_str = (
+                json.dumps(context_snapshot, ensure_ascii=False)
+                if context_snapshot
+                else "{}"
+            )
+            conn.execute(
+                "INSERT INTO conversation_archive("
+                "session_id, session_title, role, source, content, "
+                "badge, artwork_id, context_json, curation_status, created_at"
+                ") VALUES(?,?,?,?,?,?,?,?,'raw',?)",
+                (
+                    session_id,
+                    new_title,
+                    role,
+                    src_clean,
+                    clean,
+                    badge,
+                    artwork_id,
+                    ctx_str,
+                    now,
+                ),
             )
             self._prune_sessions_unlocked(conn)
             return int(cur.lastrowid)
@@ -336,6 +417,78 @@ class ShinaMemory:
                 d["artwork_path"] = str(self._resolve_artwork_path(str(d["artwork_path"])))
             out.append(d)
         return out
+
+    def get_archive_stats(self) -> Dict[str, Any]:
+        with self._lock, self._connect() as conn:
+            counts = {"raw": 0, "approved": 0, "rejected": 0, "total": 0}
+            for r in conn.execute(
+                "SELECT curation_status, COUNT(*) AS cnt "
+                "FROM conversation_archive GROUP BY curation_status"
+            ):
+                st = str(r["curation_status"])
+                c = int(r["cnt"])
+                counts[st] = counts.get(st, 0) + c
+                counts["total"] += c
+            sessions = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT session_id, MAX(session_title) AS title, "
+                    "COUNT(*) AS msg_count, "
+                    "SUM(CASE WHEN corrected_content != '' THEN 1 ELSE 0 END) "
+                    "AS corrected_count, "
+                    "MIN(created_at) AS first_at, MAX(created_at) AS last_at, "
+                    "GROUP_CONCAT(DISTINCT curation_status) AS statuses "
+                    "FROM conversation_archive "
+                    "GROUP BY session_id ORDER BY session_id DESC"
+                ).fetchall()
+            ]
+        return {"counts": counts, "sessions": sessions}
+
+    def set_archive_curation(
+        self,
+        status: str,
+        session_id: Optional[int] = None,
+        archive_id: Optional[int] = None,
+    ) -> int:
+        st = status.strip().lower()
+        if st not in {"raw", "approved", "rejected"}:
+            raise ValueError("Status harus salah satu: raw, approved, rejected")
+        with self._lock, self._connect() as conn:
+            if archive_id is not None:
+                cur = conn.execute(
+                    "UPDATE conversation_archive SET curation_status = ? "
+                    "WHERE id = ?",
+                    (st, int(archive_id)),
+                )
+                return cur.rowcount
+            if session_id is not None:
+                cur = conn.execute(
+                    "UPDATE conversation_archive SET curation_status = ? "
+                    "WHERE session_id = ?",
+                    (st, int(session_id)),
+                )
+                return cur.rowcount
+        return 0
+
+    def set_archive_correction(
+        self,
+        archive_id: int,
+        corrected_text: str,
+        status: str = "approved",
+    ) -> bool:
+        st = status.strip().lower()
+        if st not in {"raw", "approved", "rejected"}:
+            st = "approved"
+        clean = corrected_text.strip()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE conversation_archive "
+                "SET corrected_content = ?, curation_status = ? "
+                "WHERE id = ? AND role = 'assistant'",
+                (clean, st, int(archive_id)),
+            )
+            return cur.rowcount > 0
+    
 
     # ------------------------------------------------------------------
     # Wadah / Koleksi Karya Shina (Artworks Vault)
@@ -510,40 +663,21 @@ class ShinaMemory:
 
     def build_memory_context(self, query: str, closeness: int) -> str:
         profile = self.get_profile()
-        memories = self.search_memories(query, limit=4)
+        memories = self.search_memories(query, limit=3)
         with self._lock, self._connect() as conn:
             unlocked = conn.execute(
                 "SELECT content FROM secrets "
                 "WHERE min_trust <= ? AND shared = 0 "
-                "ORDER BY min_trust ASC LIMIT 2",
+                "ORDER BY min_trust ASC LIMIT 1",
                 (closeness,),
             ).fetchall()
-            shared_rows = conn.execute(
-                "SELECT content FROM secrets "
-                "WHERE shared = 1 ORDER BY id DESC LIMIT 2"
-            ).fetchall()
-            locked_cnt = conn.execute(
-                "SELECT COUNT(*) FROM secrets "
-                "WHERE min_trust > ? AND shared = 0",
-                (closeness,),
-            ).fetchone()[0]
 
         lines: List[str] = []
         if profile.get("user_summary"):
             lines.append(
-                "- Catatan profil tentang dia dari obrolan sebelumnya "
-                "(bisa sudah tidak berlaku; jangan anggap sebagai kondisi "
-                "hari ini): " + profile["user_summary"]
-            )
-        if profile.get("style_notes"):
-            lines.append(
-                "- Preferensi gaya ngobrol yang pernah tercatat: "
-                + profile["style_notes"]
-            )
-        if profile.get("relationship_note"):
-            lines.append(
-                "- Catatan dinamika lama (bukan fakta tentang perasaan "
-                "dia saat ini): " + profile["relationship_note"]
+                "- Fakta latar tentang suamimu (hanya latar belakang, JANGAN "
+                "diungkit kalau tidak nyambung dengan pesannya sekarang): "
+                + profile["user_summary"]
             )
         for m in memories:
             lines.append(f"- Ingatan ({m['topic']}): {m['content']}")
@@ -551,16 +685,6 @@ class ShinaMemory:
             lines.append(
                 "- Rahasia hatimu yg mulai boleh dibuka kalau pas: "
                 f"{s['content']}"
-            )
-        for sr in shared_rows:
-            lines.append(
-                "- Rahasia pribadimu yg dulu udah pernah kamu jujurin ke dia: "
-                f"{sr['content']}"
-            )
-        if locked_cnt > 0:
-            lines.append(
-                f"- (Kamu masih menyimpan {locked_cnt} rahasia pribadi "
-                "yg belum saatnya diceritakan)"
             )
         return "\n".join(lines)
 
@@ -571,47 +695,43 @@ class ShinaMemory:
             return False
         lines = []
         for m in history[-12:]:
-            who = "Dia" if m["role"] == "user" else "Shina"
+            who = "Dia" if m["role"] == "user" else "Yumina Shina"
             lines.append(f"{who}: {m['content'][:220]}")
         convo = "\n".join(lines)
         prompt = "\n".join([
-            "Rangkum sesi obrolan Shina dan Sonatha ini ke JSON.",
+            "Rangkum sesi obrolan Yumina Shina dan Sonatha ini ke JSON.",
             f"Suasana: {state_summary}" if state_summary else "",
             "Transkrip:",
             convo,
-            "Balas HANYA JSON datar dengan kunci string:",
-            "- user_summary: fakta/cerita baru ttg Sonatha atau kosong",
-            "- style_notes: cara asik menghadapi dia atau kosong",
-            "- relationship_note: 1 kalimat hubungan saat ini",
-            "- mem_topic: topik bahasan utama sesi ini (2-4 kata)",
-            "- mem_content: 1 kalimat ringkas apa yg dibahas/dialami",
+            "Balas HANYA JSON datar dengan kunci string (isi string kosong jika tidak ada):",
+            "- user_summary: fakta stabil baru ttg Sonatha yg jelas dia ucapkan, atau kosong",
+            "- mem_topic: topik bahasan utama sesi ini (2-4 kata) atau kosong",
+            "- mem_content: 1 kalimat ringkas apa yg diceritakan Sonatha, atau kosong",
             "- mem_importance: angka 5 sampai 9",
             "- session_summary: 1 kalimat ringkasan obrolan sesi ini",
-            "- inner_thought: 1 kalimat isi hati jujur Shina",
+            "- inner_thought: 1 kalimat isi hati jujur Yumina Shina",
             "- new_secret_title: kode unik snake_case (2-3 kata) jika muncul "
-            "perasaan/gengsi terpendam baru di hati Shina, atau kosong",
-            "- new_secret_content: 1 kalimat rahasia batin baru Shina "
+            "perasaan/gengsi terpendam baru di hati Yumina Shina, atau kosong",
+            "- new_secret_content: 1 kalimat rahasia batin baru Yumina Shina "
             "(pakai sudut pandang 'Aku...'), atau kosong",
             "- new_secret_trust: angka 45 sampai 85",
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": prompt}],
-            {"num_ctx": 2048, "num_predict": 320},
+            {"num_ctx": 2048, "num_predict": 280},
         )
         if not res:
             return False
         u_sum = str(res.get("user_summary", "")).strip()
-        if u_sum:
+        if u_sum.lower() not in _PLACEHOLDER_VALS and len(u_sum) >= 8:
             self.merge_profile_note("user_summary", u_sum)
-        s_note = str(res.get("style_notes", "")).strip()
-        if s_note:
-            self.merge_profile_note("style_notes", s_note)
-        r_note = str(res.get("relationship_note", "")).strip()
-        if r_note and r_note.lower() not in {"none", "-"}:
-            self.set_profile("relationship_note", r_note)
         mt = str(res.get("mem_topic", "")).strip()
         mc = str(res.get("mem_content", "")).strip()
-        if mt and mc and mc.lower() not in {"none", "-"}:
+        if (
+            mt.lower() not in _PLACEHOLDER_VALS
+            and mc.lower() not in _PLACEHOLDER_VALS
+            and len(mc) >= 8
+        ):
             imp = _safe_int(res.get("mem_importance"), 6)
             self.add_memory(mt, mc, imp)
         s_sum = str(res.get("session_summary", "")).strip()
@@ -620,7 +740,10 @@ class ShinaMemory:
             self.add_diary_entry(s_sum, thought)
         sec_t = str(res.get("new_secret_title", "")).strip()
         sec_c = str(res.get("new_secret_content", "")).strip()
-        if sec_t and sec_c:
+        if (
+            sec_t.lower() not in _PLACEHOLDER_VALS
+            and sec_c.lower() not in _PLACEHOLDER_VALS
+        ):
             sec_tr = _safe_int(res.get("new_secret_trust"), 60)
             self.add_secret(sec_t, sec_c, sec_tr)
         return True

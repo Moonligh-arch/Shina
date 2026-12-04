@@ -218,19 +218,33 @@ class PycairoArtSkill:
         if not self.has_visual_cue(user_text, due):
             return "none", ""
         prompt = "\n".join([
-            "Kamu adalah intuisi batin Shina.",
+            "Kamu adalah intuisi batin Yumina Shina (dipanggil Yum/Yumina/Shina/Shin/ayang).",
+            "### KONTEKS WAKTU & SUASANA HATI",
             state.get_realtime_context(),
+            "",
+            "### PESAN PENGGUNA",
             f"Pesan dia: {user_text}",
-            "Tentukan apakah dia sedang meminta/menagih GAMBAR",
-            "VISUAL (kartu/ilustrasi/objek gambar), dan apakah",
-            "Shina mau menggambarnya sekarang sesuai mood & jam.",
-            "(Jika dia cuma minta makanan/kopi/bantuan teks biasa,",
-            "pilih none! Jika mood bagus & jam wajar, pilih draw!)",
-            "Balas HANYA JSON valid:",
-            "- action: pilih satu dari none, draw, refuse",
-            "- detail: deskripsi visual lengkap jika draw (pastikan",
-            "  ejaan nama benar misal Moonlight x Shina), atau",
-            "  alasan perasaan Shina jika refuse, atau kosong.",
+            "",
+            "### TUGAS KEPUTUSAN",
+            "Tentukan apakah dia sedang meminta atau menagih GAMBAR VISUAL "
+            "(kartu, ilustrasi, atau objek gambar), lalu putuskan tindakan Yumina Shina "
+            "berdasarkan kondisi batin, mood, dan jam saat ini:",
+            "- Pilih 'none' jika dia tidak meminta gambar visual (misalnya cuma ngobrol, "
+            "minta makanan/kopi, atau bantuan teks biasa).",
+            "- Pilih 'draw' jika dia meminta gambar visual dan mood mendukung "
+            "(terutama saat playful, warm, chill, flustered, atau obsessed melukis buat suami) "
+            "serta jam masih wajar.",
+            "- Pilih 'refuse' jika dia meminta gambar visual namun Yumina Shina sedang "
+            "dingin/menolak/lelah (misalnya angry, jealous, annoyed, sleepy, atau larut malam).",
+            "",
+            "### FORMAT BALASAN",
+            "Balas HANYA dengan satu objek JSON valid tanpa teks tambahan atau markdown fence:",
+            "{",
+            '  "action": "none | draw | refuse",',
+            '  "detail": "deskripsi visual lengkap jika draw (pastikan ejaan nama benar, '
+            'misal Moonlight x Yumina Shina), atau alasan perasaan Yumina Shina jika '
+            'refuse, atau string kosong \\"\\" jika none"',
+            "}",
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": prompt}],
@@ -259,6 +273,8 @@ class PycairoArtSkill:
             return False, "sudah tengah malam waktunya tidur"
         if mood == "sleepy" or energy < 20:
             return False, "mata udah ngantuk dan capek banget"
+        if mood in {"angry", "jealous"}:
+            return False, "hatiku lagi dingin dan nggak pengen megang kuas dulu"
         return True, "ok"
 
     def _ask_draw_code(self, req_txt: str, err_hint: str = "") -> str:

@@ -17,6 +17,7 @@ ENV_FILE = ROOT / ".env"
 DATA_DIR = ROOT / "data"
 DB_FILE = DATA_DIR / "shina.db"
 STATE_FILE = DATA_DIR / "shina_state.json"
+WORLD_FILE = DATA_DIR / "shina_world.json"
 ARTWORKS_DIR = DATA_DIR / "artworks"
 VAULT_FILE = DATA_DIR / "shina_memory.vault"
 MAGIC = b"SHINAVAULT1"
@@ -139,6 +140,10 @@ def cmd_pack() -> None:
             zf.write(STATE_FILE, arcname="shina_state.json")
             packed_items.append("shina_state.json")
 
+        if WORLD_FILE.exists():
+            zf.write(WORLD_FILE, arcname="shina_world.json")
+            packed_items.append("shina_world.json")
+
         if ARTWORKS_DIR.exists():
             svg_cnt = 0
             for svg in sorted(ARTWORKS_DIR.glob("*.svg")):
@@ -189,11 +194,13 @@ def cmd_unpack() -> None:
                 DB_FILE.write_bytes(zf.read(member))
             elif member == "shina_state.json":
                 STATE_FILE.write_bytes(zf.read(member))
+            elif member == "shina_world.json":
+                WORLD_FILE.write_bytes(zf.read(member))
             elif member.startswith("artworks/") and member.endswith(".svg"):
                 fname = Path(member).name
                 (ARTWORKS_DIR / fname).write_bytes(zf.read(member))
 
-    print("✅ Ingatan, perasaan, & koleksi karya Shina berhasil dipulihkan!")
+    print("✅ Ingatan, perasaan, dunia harian, & koleksi karya Yumina Shina berhasil dipulihkan!")
 
 
 def cmd_migrate() -> None:
@@ -203,11 +210,80 @@ def cmd_migrate() -> None:
     ShinaMemory()
     st = ShinaState()
     st.save()
-    print("✅ Struktur database & state kosong Shina siap dipakai!")
+    print("✅ Struktur database & state Yumina Shina siap dipakai!")
+
+
+def cmd_archive_stats() -> None:
+    from shina_core.memory import ShinaMemory
+
+    info = ShinaMemory().get_archive_stats()
+    c = info["counts"]
+    print(
+        f"📚 Arsip Percakapan Yumina Shina — Total: {c['total']} pesan "
+        f"(raw={c.get('raw', 0)}, approved={c.get('approved', 0)}, "
+        f"rejected={c.get('rejected', 0)})"
+    )
+    for s in info["sessions"]:
+        print(
+            f"  • Sesi #{s['session_id']} [{s['statuses']}] "
+            f"{s['title']} ({s['msg_count']} pesan, "
+            f"polesan={s['corrected_count']})"
+        )
+
+
+def cmd_archive_status(args: list[str]) -> None:
+    from shina_core.memory import ShinaMemory
+
+    if len(args) < 3 or args[1] not in {"--session", "--id"}:
+        print(
+            "Gunakan: python manage.py archive:status "
+            "<raw|approved|rejected> <--session ID | --id ARCHIVE_ID>"
+        )
+        sys.exit(1)
+    status, flag = args[0], args[1]
+    try:
+        target = int(args[2])
+    except ValueError:
+        print("❌ ID harus berupa angka.")
+        sys.exit(1)
+    mem = ShinaMemory()
+    try:
+        updated = (
+            mem.set_archive_curation(status, session_id=target)
+            if flag == "--session"
+            else mem.set_archive_curation(status, archive_id=target)
+        )
+    except ValueError as exc:
+        print(f"❌ {exc}")
+        sys.exit(1)
+    print(f"✅ {updated} baris arsip diubah ke status '{status.strip().lower()}'.")
+
+
+def cmd_archive_correct(args: list[str]) -> None:
+    from shina_core.memory import ShinaMemory
+
+    if len(args) < 2:
+        print(
+            "Gunakan: python manage.py archive:correct "
+            '<ARCHIVE_ID> "<balasan polesan>"'
+        )
+        sys.exit(1)
+    try:
+        aid = int(args[0])
+    except ValueError:
+        print("❌ ARCHIVE_ID harus berupa angka.")
+        sys.exit(1)
+    text = " ".join(args[1:])
+    ok = ShinaMemory().set_archive_correction(aid, text)
+    if not ok:
+        print("❌ ID arsip tidak ditemukan atau bukan balasan assistant.")
+        sys.exit(1)
+    print(f"✅ Balasan arsip #{aid} berhasil dipoles & ditandai 'approved'!")
 
 
 def main() -> None:
     cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "help"
+    rest = sys.argv[2:]
     if cmd == "key:generate":
         cmd_key_generate()
     elif cmd == "pack":
@@ -216,12 +292,21 @@ def main() -> None:
         cmd_unpack()
     elif cmd == "migrate":
         cmd_migrate()
+    elif cmd == "archive:stats":
+        cmd_archive_stats()
+    elif cmd == "archive:status":
+        cmd_archive_status(rest)
+    elif cmd == "archive:correct":
+        cmd_archive_correct(rest)
     else:
-        print("Perintah manage.py Shina (ala artisan):")
-        print("  python manage.py key:generate  # Buat .env & kunci acak baru")
-        print("  python manage.py pack          # Enkripsi ingatan -> data/shina_memory.vault")
-        print("  python manage.py unpack        # Pulihkan ingatan dari data/shina_memory.vault")
-        print("  python manage.py migrate       # Siapkan DB bersih dari nol")
+        print("Perintah manage.py Yumina Shina:")
+        print("  python manage.py key:generate    # Buat .env & kunci acak baru")
+        print("  python manage.py pack            # Enkripsi ingatan -> data/shina_memory.vault")
+        print("  python manage.py unpack          # Pulihkan ingatan dari data/shina_memory.vault")
+        print("  python manage.py migrate         # Siapkan/migrasi struktur DB")
+        print("  python manage.py archive:stats   # Rekap arsip percakapan & kurasi")
+        print("  python manage.py archive:status <status> <--session ID|--id ID>")
+        print('  python manage.py archive:correct <archive_id> "<balasan polesan>"')
 
 
 if __name__ == "__main__":

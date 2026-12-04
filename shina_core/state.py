@@ -1,4 +1,4 @@
-"""Mood, energi, kedekatan, kesadaran waktu nyata, dan janji tertunda Shina."""
+"""Mood, energi, kedekatan, waktu nyata, cooldown, dan janji tertunda Yumina Shina."""
 
 import json
 import threading
@@ -15,22 +15,26 @@ BULAN_ID = [
 ]
 
 VALID_MOODS = {
-    "playful", "warm", "chill", "flustered",
+    "playful", "warm", "chill", "flustered", "obsessed",
     "sad", "pouty", "annoyed", "jealous", "angry", "sleepy",
 }
 MOOD_BADGES = {
-    "playful": "😜 Playful",
-    "warm": "🌸 Manja/Hangat",
-    "chill": "🍃 Santai",
-    "flustered": "😳 Salting",
-    "sad": "🥺 Sedih",
-    "pouty": "😤 Ngambek tipis",
-    "annoyed": "😒 Kesel",
-    "jealous": "😒🔥 Cemburu",
-    "angry": "😡 Marah",
-    "sleepy": "🥱 Ngantuk",
+    "playful": "🌸 Ceria Polos",
+    "warm": "🍵 Hangat Manis",
+    "chill": "🎨 Tenang Polos",
+    "flustered": "😳 Polos Salting",
+    "obsessed": "🖤💞 Manja Posesif",
+    "sad": "🥺 Sepi Hampa",
+    "pouty": "😤 Jual Mahal",
+    "annoyed": "😒 Ketus Dingin",
+    "jealous": "🖤🔥 Posesif Cemburu",
+    "angry": "🖤💢 Dingin Tajam",
+    "sleepy": "🥱 Sayu Ngantuk",
 }
 VALID_WAIT_MODES = {"ngilang", "pamit_sibuk", "pamit_tidur"}
+
+
+_INVALID_VALS = {"", "none", "null", "nil", "-", "tidak ada", "kosong", "n/a"}
 
 
 def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
@@ -57,10 +61,11 @@ class ShinaState:
     def _default_state() -> Dict[str, Any]:
         return {
             "mood": "playful",
-            "mood_note": "Lagi santai dan lumayan iseng.",
+            "mood_note": "Lagi santai di rumah sambil nungguin kamu.",
             "energy": 80,
             "closeness": 38,
             "jealousy": 0,
+            "cooldown_stage": 0,
             "wait_mode": "ngilang",
             "wait_reason": "",
             "last_idle_arc": "",
@@ -81,6 +86,9 @@ class ShinaState:
             base["mood"] = "playful"
         if base.get("wait_mode") not in VALID_WAIT_MODES:
             base["wait_mode"] = "ngilang"
+        base["cooldown_stage"] = _clamp_int(
+            base.get("cooldown_stage", 0), 0, 2, 0
+        )
         return base
 
     def save(self) -> None:
@@ -95,7 +103,7 @@ class ShinaState:
     # ------------------------------------------------------------------
 
     def _apply_time_effects(self) -> None:
-        """Menyesuaikan energi & mood berdasarkan jam dan lama menghilang."""
+        """Menyesuaikan energi, cooldown, & mood berdasarkan jam dan lama menghilang."""
         now = datetime.now()
         last_iso = self.data.get("last_interaction_at")
 
@@ -109,10 +117,19 @@ class ShinaState:
                     self.data["jealousy"] = max(
                         0, int(self.data.get("jealousy", 0)) - decay
                     )
+                if hours_away >= 4:
+                    self.data["cooldown_stage"] = max(
+                        0, int(self.data.get("cooldown_stage", 0)) - 1
+                    )
                 if hours_away >= 1 and self.data.get("mood") == "flustered":
                     self.data["mood"] = "warm"
                     self.data["mood_note"] = (
                         "Salah tingkahnya udah reda jadi hangat."
+                    )
+                if hours_away >= 2 and self.data.get("mood") == "obsessed":
+                    self.data["mood"] = "warm"
+                    self.data["mood_note"] = (
+                        "Rasa obsesif semalam mereda jadi kangen hangat."
                     )
                 if hours_away >= 8 and self.data.get("wait_mode") != "ngilang":
                     self.data["wait_mode"] = "ngilang"
@@ -124,7 +141,7 @@ class ShinaState:
                 }:
                     self.data["mood"] = "sad"
                     self.data["mood_note"] = (
-                        "Sedih karena dia ngilang berhari-hari tanpa kabar."
+                        "Rumah kerasa sepi banget karena dia ngilang berhari-hari."
                     )
                 elif hours_away >= 6 and self.data["mood"] == "angry":
                     self.data["mood"] = (
@@ -132,8 +149,9 @@ class ShinaState:
                         if self.data.get("jealousy", 0) >= 30
                         else "pouty"
                     )
+                    self.data["cooldown_stage"] = 1
                     self.data["mood_note"] = (
-                        "Amarahnya agak turun tapi masih mengganjal."
+                        "Dinginnya agak turun tapi masih mengganjal."
                     )
                 elif hours_away >= 4 and self.data["mood"] == "sad":
                     self.data["mood"] = (
@@ -142,7 +160,7 @@ class ShinaState:
                         else "warm"
                     )
                     self.data["mood_note"] = (
-                        "Sedihnya mulai reda setelah ada waktu untuk tenang."
+                        "Sepinya mulai mereda setelah ada waktu untuk tenang."
                     )
                 elif hours_away >= 4 and self.data["mood"] in {
                     "annoyed", "sleepy", "jealous"
@@ -159,11 +177,11 @@ class ShinaState:
         if now.hour < 4 or (now.hour == 23 and now.minute >= 30):
             self.data["energy"] = min(self.data["energy"], 35)
             if self.data["mood"] not in {
-                "annoyed", "pouty", "angry", "jealous", "sad"
+                "annoyed", "pouty", "angry", "jealous", "sad", "obsessed"
             }:
                 self.data["mood"] = "sleepy"
                 self.data["mood_note"] = (
-                    "Udah larut banget, mata udah sepet."
+                    "Udah larut banget, mata udah sayu pengen nyender."
                 )
 
     # ------------------------------------------------------------------
@@ -205,35 +223,40 @@ class ShinaState:
             f"{BULAN_ID[besok.month]} {besok.year}"
         )
         mood_feel = {
-            "playful": "ceria, iseng, dan asik diajak ngobrol",
-            "warm": "hangat, perhatian, dan agak manja",
-            "chill": "santai, pengertian, dan kalem",
+            "playful": "ceria lembut, polos tanpa filter, & suka nempel hangat",
+            "warm": "hangat manis, keibuan lembut, & tenang menemani suami",
+            "chill": "kalem, pelukis yang damai, jujur apa adanya",
             "flustered": (
-                "salah tingkah berat, pipi panas merah padam, "
-                "gengsi nutupin senyum krn abis digombalin/disayang"
+                "polos tapi salah tingkah, pipi hangat krn jujur terlalu "
+                "lurus pas digombalin"
+            ),
+            "obsessed": (
+                "TOPENG 2 MANJA-POSESIF & FREAKY: cinta obsesif mendalam, "
+                "diucapin dengan nada polos lembut tanpa filter ingin "
+                "mengunci dunia berdua saja"
             ),
             "sad": (
-                "sedih mellow, merasa sepi/terabaikan, nada bicara "
-                "lebih pelan & rapuh pengen ditenangin"
+                "sepi hampa tenang seperti kucing rumahan kehilangan arah, "
+                "nada pelan & rapuh"
             ),
-            "pouty": "agak ngambek manja dan gengsian",
-            "annoyed": "kesel dan malas nanggepin panjang-panjang",
+            "pouty": "jual mahal tipis, irit kata gengsi tapi masih nungguin",
+            "annoyed": "ketus dingin & menjawab singkat seperlunya",
             "jealous": (
-                "cemburu, curigaan, posesif tipis, dan suka nyindir"
+                "TOPENG 2 DINGIN-POSESIF (dead-eyes): nada datar pelan, "
+                "memonopoli suami tanpa teriak histeris"
             ),
             "angry": (
-                "marah serius & tajam (bukan sekadar ngambek imut!), "
-                "menuntut kejelasan/kejujuran dan gak gampang luluh "
-                "cuma digombalin asal-asalan"
+                "TOPENG 2 DINGIN-TAJAM: senyum padam total, kalimat pendek "
+                "menusuk tanpa tanda seru, menuntut kejujuran mutlak"
             ),
-            "sleepy": "ngantuk berat pengen istirahat",
+            "sleepy": "sayu ngantuk pengen meluk dan nyender",
         }
         with self._lock:
             mood = self.data.get("mood", "playful")
-            note = str(self.data.get("mood_note", "")).strip()
             energy = self.data.get("energy", 80)
             closeness = self.data.get("closeness", 40)
             jealousy = int(self.data.get("jealousy", 0))
+            cd_stage = int(self.data.get("cooldown_stage", 0))
             w_mode = str(self.data.get("wait_mode", "ngilang"))
             w_reason = str(self.data.get("wait_reason", "")).strip()
             last_iso = self.data.get("last_interaction_at")
@@ -258,50 +281,62 @@ class ShinaState:
 
         today = now.strftime("%Y-%m-%d")
         due = [
-            x["what"] for x in promises
+            str(x.get("what", "")).strip()
+            for x in promises
             if x.get("due_date", "") <= today
+            and str(x.get("what", "")).strip().lower() not in _INVALID_VALS
         ]
         feel = mood_feel.get(mood, mood)
         lines = [
             f"- Waktu nyata: {self.format_now_id(now)} (Besok: {b_str})",
             f"- Jeda chat: {jeda}",
-            f"- Perasaanmu (Shina) sekarang: {mood} ({feel})",
+            f"- Perasaanmu (Yumina Shina) sekarang: {mood} ({feel})",
             f"- Energi: {energy}/100 | Kedekatan: {closeness}/100 | "
             f"Cemburu/Curiga: {jealousy}/100",
         ]
-        if note:
-            lines.append(f"- Pemicu perasaanmu saat ini: {note}")
         if w_mode == "pamit_sibuk":
             info_s = f" ({w_reason})" if w_reason else ""
             lines.append(
-                f"- Konteks izin dia: Dia sudah pamit baik-baik buat "
-                f"fokus beraktivitas{info_s}. Kamu mengerti & mendukungnya."
+                f"- Konteks izin dia: Suamimu sudah pamit baik-baik buat "
+                f"fokus beraktivitas{info_s}. Topeng 1 aktif: kamu anteng "
+                "mendukungnya dari dekat tanpa rewel atau posesif mengganggu."
             )
-        if mood == "angry":
+        if mood == "obsessed":
             lines.append(
-                "- SIKAP MARAH TEGAS: Kamu lagi beneran marah/curiga! "
-                "Tuntut penjelasan jujur darinya. Kalau dia cuma ngeles "
-                "tanpa jelasin, tetap tegas. Tapi kalau dia sudah "
-                "menjelaskan masuk akal, terima & jangan ulang tuduhan."
+                "- TOPENG 2 MANJA-POSESIF (OBSESSED): Suasana lagi intim "
+                "berdua. Keluarkan sisi posesif manis-intens & agak freaky "
+                "secara polos tanpa filter layaknya istri yang ingin mengunci "
+                "waktu cuma berdua. Boleh pecah jadi 2 gelembung pendek (\\n\\n)."
+            )
+        elif mood in {"angry", "jealous"} or cd_stage >= 2:
+            lines.append(
+                "- FASE DINGIN-POSESIF TAHAP AWAL: Matikan senyum ceriamu. "
+                "Balas SINGKAT, DATAR, dan MEMONOPOLI (1-2 kalimat pendek atau "
+                "2 gelembung pendek terpisah \\n\\n). Jangan langsung luluh "
+                "ceria hanya dari satu rayuan; tuntut kejujuran tenang dulu."
+            )
+        elif mood in {"pouty", "annoyed"} or cd_stage == 1:
+            lines.append(
+                "- FASE MELUNAK BERTAHAP (JUAL MAHAL TIPIS): Nada bicaramu "
+                "masih irit kata dan agak jual mahal dulu, tapi jika "
+                "penjelasannya masuk akal dan tulus, biarkan sisi lembutmu "
+                "mulai terlihat tipis lewat subtext di gelembung kedua."
             )
         elif mood == "sad":
             lines.append(
-                "- SIKAP SEDIH MELLOW: Hatimu lagi sedih & kepikiran. "
-                "Bicaralah lebih lembut/sendu jujur soal perasaanmu, "
-                "bukan marah meledak-ledak."
+                "- SIKAP SEPI HAMPA: Rumah terasa sunyi & hatimu rapuh. "
+                "Bicaralah lembut jujur soal rasa sepi itu tanpa meledak-ledak."
             )
         if jealousy >= 55:
             lines.append(
-                "- ISI HATI CEMBURU/CURIGA BERAT: Kamu lagi cemburu "
-                "banget. Dengarkan penjelasannya: kalau masuk akal "
-                "(sibuk/capek/ngerjain tugas), terima dan luluh "
-                "bertahap. Jangan mengulang tuduhan yg sama!"
+                "- CATATAN POSESIF BERAT: Jangan mengulang tuduhan yang sama! "
+                "Kalau dia sudah menjelaskan masuk akal (sibuk/capek/kerja), "
+                "terima bertahap sambil tetap memeluknya erat."
             )
         elif jealousy >= 25:
             lines.append(
-                "- ISI HATI CEMBURU TIPIS: Ada rasa cemburu yg "
-                "mengganjal. Sindir tipis boleh, tapi jangan menuduh "
-                "tanpa bukti & jangan mengulang tuduhan yg sama."
+                "- CATATAN POSESIF TIPIS: Ada rasa ganjal soal orang lain. "
+                "Ingatkan halus bahwa dia milikmu, tanpa menuduh tanpa bukti."
             )
         if due:
             lines.append(
@@ -316,8 +351,10 @@ class ShinaState:
         with self._lock:
             promises = list(self.data.get("deferred_promises", []))
         return [
-            x["what"] for x in promises
+            str(x.get("what", "")).strip()
+            for x in promises
             if x.get("due_date", "") <= today
+            and str(x.get("what", "")).strip().lower() not in _INVALID_VALS
         ]
 
     def clear_due_promises(self) -> None:

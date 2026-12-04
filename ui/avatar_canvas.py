@@ -12,6 +12,7 @@ AURA = {
     "warm": "#ff8fab",
     "chill": "#b88cff",
     "flustered": "#ff4d88",
+    "obsessed": "#d91e6b",
     "sad": "#6d8bfa",
     "pouty": "#ff9666",
     "annoyed": "#ef476f",
@@ -72,7 +73,11 @@ class AvatarCanvas(QWidget):
             self._next_blink -= 1
             if self._next_blink <= 0:
                 self._blink = 2 if not self._talking else 3
-                self._next_blink = random.randint(25, 54)
+                self._next_blink = (
+                    random.randint(44, 76)
+                    if self._mood == "obsessed"
+                    else random.randint(25, 54)
+                )
         self.update()
 
     def paintEvent(self, _ev) -> None:
@@ -100,7 +105,7 @@ class AvatarCanvas(QWidget):
         glow = QRadialGradient(QPointF(cx, cy - 6), 162)
         c0 = QColor(ac)
         c0.setAlpha(
-            98 if self._mood in {"flustered", "angry"}
+            104 if self._mood in {"flustered", "angry", "obsessed"}
             else (85 if self._talking else 54)
         )
         c1 = QColor(ac)
@@ -287,10 +292,16 @@ class AvatarCanvas(QWidget):
         p.setBrush(skin)
         p.drawPath(face)
 
-        if self._mood == "angry":
+        if self._mood in {"angry", "jealous", "obsessed"}:
+            shd_c = (
+                QColor(68, 14, 42, 72)
+                if self._mood == "obsessed"
+                else QColor(32, 12, 30, 98)
+            )
+            shd_end = QColor(shd_c.red(), shd_c.green(), shd_c.blue(), 0)
             shd = QLinearGradient(0, -32, 0, 6)
-            shd.setColorAt(0.0, QColor(42, 16, 36, 95))
-            shd.setColorAt(1.0, QColor(42, 16, 36, 0))
+            shd.setColorAt(0.0, shd_c)
+            shd.setColorAt(1.0, shd_end)
             p.save()
             p.setClipPath(face)
             p.setPen(Qt.PenStyle.NoPen)
@@ -320,12 +331,15 @@ class AvatarCanvas(QWidget):
                         QPointF(cx_b + k + 1.8, 17.5),
                     )
         else:
-            hot = {"warm", "pouty", "playful", "jealous", "angry"}
+            hot = {"warm", "pouty", "playful", "jealous", "angry", "obsessed"}
             ba = (
                 42 if self._mood == "sad"
                 else (
-                    148 if self._mood in {"jealous", "angry"}
-                    else (110 if self._mood in hot else 65)
+                    162 if self._mood == "obsessed"
+                    else (
+                        148 if self._mood in {"jealous", "angry"}
+                        else (110 if self._mood in hot else 65)
+                    )
                 )
             )
             bl = QColor("#ff8da8")
@@ -392,6 +406,8 @@ class AvatarCanvas(QWidget):
                 lid_drop = 2.0
             elif self._mood == "flustered":
                 lid_drop = 1.2
+            elif self._mood == "obsessed":
+                lid_drop = 1.8
 
             eye_clip = QPainterPath()
             eye_clip.moveTo(ex - 12.5, ey + 1 + lid_drop * 0.4)
@@ -425,13 +441,26 @@ class AvatarCanvas(QWidget):
             p.drawEllipse(QPointF(gx, gy), 8.4, 9.2)
 
             p.setBrush(QColor("#2b0a1d"))
-            pw = 1.4 if self._mood == "angry" else 2.0
-            ph = 3.8 if self._mood == "angry" else 4.8
+            if self._mood in {"angry", "jealous"}:
+                pw, ph = 1.4, 3.6
+            elif self._mood == "obsessed":
+                pw, ph = 2.6, 5.4
+            else:
+                pw, ph = 2.0, 4.8
             p.drawEllipse(QPointF(gx, gy), pw, ph)
 
-            p.setBrush(QColor("#ffffff"))
-            p.drawEllipse(QPointF(gx - 2.8, gy - 3.8), 2.6, 2.2)
-            p.drawEllipse(QPointF(gx + 3.2, gy + 2.8), 1.4, 1.4)
+            if self._mood in {"angry", "jealous"}:
+                glint = QColor(255, 215, 230, 125)
+                p.setBrush(glint)
+                p.drawEllipse(QPointF(gx + 3.0, gy + 3.2), 1.1, 1.1)
+            elif self._mood == "obsessed":
+                p.setBrush(QColor("#ffb3d1"))
+                p.drawEllipse(QPointF(gx - 2.4, gy - 3.4), 2.1, 1.9)
+                p.drawEllipse(QPointF(gx + 2.8, gy + 2.6), 1.7, 1.7)
+            else:
+                p.setBrush(QColor("#ffffff"))
+                p.drawEllipse(QPointF(gx - 2.8, gy - 3.8), 2.6, 2.2)
+                p.drawEllipse(QPointF(gx + 3.2, gy + 2.8), 1.4, 1.4)
             if self._mood == "flustered":
                 p.drawEllipse(QPointF(gx + 2.6, gy - 3.2), 1.2, 1.2)
             elif self._mood == "sad":
@@ -499,6 +528,14 @@ class AvatarCanvas(QWidget):
             m.quadTo(-3.8, my + 4.8, 0.0, my + 1.0)
             m.quadTo(3.8, my + 4.8, 7.5, my + 1.2)
             p.drawPath(m)
+        elif self._mood == "obsessed":
+            p.setPen(ink)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            m = QPainterPath()
+            m.moveTo(-7.8, my - 0.2)
+            m.quadTo(0, my + 6.2, 7.8, my - 0.4)
+            p.drawPath(m)
+            self._draw_fang(p, 4.5, my + 0.5)
         elif self._mood in {"warm", "chill"}:
             p.setPen(ink)
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -679,6 +716,14 @@ class AvatarCanvas(QWidget):
             p.drawText(QPointF(-82, hy), "♥")
             p.setFont(QFont("Sans Serif", 9, QFont.Weight.Bold))
             p.drawText(QPointF(-91, hy + 17), "♥")
+        elif self._mood == "obsessed":
+            hy = -20 + math.sin(self._phase * 1.3) * 3.2
+            p.setPen(QColor("#e82c74"))
+            p.setFont(QFont("Sans Serif", 13, QFont.Weight.Bold))
+            p.drawText(QPointF(-84, hy), "♥")
+            p.drawText(QPointF(58, -30 - math.cos(self._phase) * 2.5), "♡")
+            p.setFont(QFont("Sans Serif", 9, QFont.Weight.Bold))
+            p.drawText(QPointF(-92, hy + 18), "♥")
         elif self._mood == "sleepy":
             p.setPen(QColor("#d8cfff"))
             p.setFont(QFont("Sans Serif", 10, QFont.Weight.Bold))
@@ -704,11 +749,11 @@ class AvatarCanvas(QWidget):
         p.drawRoundedRect(card, 14, 14)
 
         p.setPen(QColor("#f6f2fa"))
-        p.setFont(QFont("Sans Serif", 14, QFont.Weight.Bold))
+        p.setFont(QFont("Sans Serif", 12, QFont.Weight.Bold))
         p.drawText(
-            QRectF(32, h - 95, w - 64, 24),
+            QRectF(32, h - 94, w - 64, 24),
             Qt.AlignmentFlag.AlignLeft,
-            "Shina",
+            "Yumina Shina",
         )
 
         p.setPen(ac)

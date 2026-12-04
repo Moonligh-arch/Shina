@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import random
@@ -5,11 +6,11 @@ import re
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
 from skills.pycairo_art import PycairoArtSkill
-from .world import mark_current_activity_shared
-from .llm import OllamaClient
+from .world import get_daily_world, mark_current_activity_shared
+from .llm import CancelToken, OllamaClient
 from .memory import MAX_SESSIONS, ShinaMemory, _safe_int
 from .persona import build_system_prompt
 from .state import (
@@ -63,6 +64,18 @@ _BUSY_PAT = re.compile(
 )
 
 
+_GARBAGE_VALS = {
+    "", "none", "null", "nil", "-", "tidak ada", "kosong", "false", "n/a"
+}
+
+
+def _clean_extracted(val: Any, min_len: int = 4) -> str:
+    txt = str(val or "").strip()
+    if len(txt) < min_len or txt.lower() in _GARBAGE_VALS:
+        return ""
+    return txt
+
+
 def _quick_detect_wait_mode(user_text: str) -> Optional[str]:
     txt = user_text.strip()
     if _SLEEP_PAT.search(txt):
@@ -70,6 +83,180 @@ def _quick_detect_wait_mode(user_text: str) -> Optional[str]:
     if _BUSY_PAT.search(txt):
         return "pamit_sibuk"
     return None
+
+
+_NL_SPLIT_RE = re.compile(r"\r?\n+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?:(?<!\.)[.?!]|\.{3})(?=\s+\S)")
+_CLAUSE_SPLIT_RE = re.compile(r",(?=\s+\S)")
+
+
+def _pick_bubble_plan(
+    mood: str, rng: Any = random
+) -> Tuple[int, str, Tuple[float, float]]:
+    """Tentukan jumlah maksimal bubble, granularitas pecah, & jeda antar-bubble."""
+    r = rng.random()
+    if mood in {"warm", "chill", "sleepy"}:
+        max_b, gran = (1, "none") if r < 0.76 else (2, "sentence")
+    elif mood == "playful":
+        if r < 0.55:
+            max_b, gran = 1, "none"
+        elif r < 0.85:
+            max_b, gran = rng.randint(2, 3), "sentence"
+        else:
+            max_b, gran = rng.randint(3, 5), "clause"
+    elif mood == "obsessed":
+        if r < 0.32:
+            max_b, gran = 1, "none"
+        elif r < 0.72:
+            max_b, gran = rng.randint(2, 4), "sentence"
+        else:
+            max_b, gran = rng.randint(4, 7), "clause"
+    elif mood == "flustered":
+        if r < 0.25:
+            max_b, gran = 1, "none"
+        elif r < 0.60:
+            max_b, gran = rng.randint(2, 3), "sentence"
+        else:
+            max_b, gran = rng.randint(4, 7), "clause"
+    elif mood in {"pouty", "sad"}:
+        if r < 0.42:
+            max_b, gran = 1, "none"
+        elif r < 0.75:
+            max_b, gran = rng.randint(2, 3), "sentence"
+        else:
+            max_b, gran = rng.randint(4, 6), "clause"
+    elif mood in {"annoyed", "jealous", "angry"}:
+        if r < 0.28:
+            max_b, gran = 1, "none"
+        elif r < 0.52:
+            max_b, gran = rng.randint(2, 3), "sentence"
+        else:
+            max_b, gran = rng.randint(4, 9), "clause"
+    else:
+        max_b, gran = 1, "none"
+
+    if gran == "clause" or mood in {"angry", "annoyed", "flustered"}:
+        delay = (0.38, 0.65)
+    elif mood in {"obsessed", "sad", "sleepy"}:
+        delay = (0.68, 0.98)
+    else:
+        delay = (0.55, 0.85)
+    return max_b, gran, delay
+
+
+def _collapse_newlines(text: str, prev_space: bool) -> Tuple[str, bool]:
+    out = re.sub(r"[ \t]*\r?\n+[ \t]*", " ", text)
+    if prev_space:
+        out = out.lstrip(" ")
+    if not out:
+        return "", prev_space
+    return out, out.endswith((" ", "\t"))
+
+
+def _shape_bubble_stream(
+    tokens: Iterable[str], max_bubbles: int, granularity: str
+) -> Generator[str, None, None]:
+    """Bentuk aliran token menjadi 1 atau beberapa bubble (\\n\\n) sesuai rencana."""
+    if max_bubbles <= 1 or granularity == "none":
+        prev_sp = False
+        for tok in tokens:
+            chunk, prev_sp = _collapse_newlines(tok, prev_sp)
+            if chunk:
+                yield chunk
+        return
+
+    bubbles_opened = 1
+    buf = ""
+    emitted_len = 0
+    prev_sp = False
+
+    def _find_split(text: str) -> Optional[Tuple[int, int, str]]:
+        candidates: List[Tuple[int, int, str]] = []
+        m_nl = _NL_SPLIT_RE.search(text)
+        if m_nl:
+            left = text[: m_nl.start()]
+            if (emitted_len + len(left.strip(" ."))) >= 2 and text[
+                m_nl.end() :
+            ].strip():
+                candidates.append(
+                    (m_nl.start(), m_nl.end(), left.rstrip())
+                )
+
+        if granularity in {"sentence", "clause"}:
+            min_s = 3 if granularity == "clause" else 14
+            for m_s in _SENTENCE_SPLIT_RE.finditer(text):
+                left = text[: m_s.end()]
+                if (
+                    (emitted_len > 0 or bool(left.strip(" .")))
+                    and (emitted_len + len(left.strip(" ."))) >= min_s
+                ):
+                    candidates.append(
+                        (m_s.start(), m_s.end(), left.rstrip())
+                    )
+                    break
+
+        if granularity == "clause":
+            for m_c in _CLAUSE_SPLIT_RE.finditer(text):
+                left = text[: m_c.start()]
+                if (
+                    (emitted_len > 0 or bool(left.strip(" .")))
+                    and (emitted_len + len(left.strip(" ."))) >= 2
+                ):
+                    candidates.append(
+                        (m_c.start(), m_c.end(), left.rstrip(", "))
+                    )
+                    break
+
+        if not candidates:
+            return None
+        return min(candidates, key=lambda item: item[0])
+
+    for tok in tokens:
+        if bubbles_opened >= max_bubbles:
+            if buf:
+                chunk, prev_sp = _collapse_newlines(buf, prev_sp)
+                buf = ""
+                if chunk:
+                    yield chunk
+            chunk, prev_sp = _collapse_newlines(tok, prev_sp)
+            if chunk:
+                yield chunk
+            continue
+
+        buf += tok
+        while bubbles_opened < max_bubbles and buf:
+            hit = _find_split(buf)
+            if not hit:
+                break
+            _start, end, left_txt = hit
+            if left_txt:
+                yield left_txt + "\n\n"
+                bubbles_opened += 1
+                emitted_len = 0
+                prev_sp = False
+                buf = buf[end:].lstrip()
+            else:
+                buf = buf[end:].lstrip()
+
+        if bubbles_opened >= max_bubbles and buf:
+            chunk, prev_sp = _collapse_newlines(buf, prev_sp)
+            buf = ""
+            if chunk:
+                yield chunk
+        elif bubbles_opened < max_bubbles and len(buf) > 40:
+            cut = buf.rfind(" ", 0, len(buf) - 10)
+            if cut > 0:
+                head = buf[:cut]
+                if not re.search(r"[\n,.?!]", head):
+                    yield head
+                    emitted_len += len(head.strip())
+                    prev_sp = head.endswith((" ", "\t"))
+                    buf = buf[cut:]
+
+    if buf:
+        chunk, _ = _collapse_newlines(buf, prev_sp)
+        if chunk.rstrip():
+            yield chunk.rstrip()
 
 
 class ShinaEngine:
@@ -87,6 +274,7 @@ class ShinaEngine:
         self.last_artwork_path: Optional[Path] = None
         self.last_artwork_id: Optional[int] = None
         self.last_artwork_title: str = ""
+        self.last_bubble_delay_range: Tuple[float, float] = (0.55, 0.85)
         self._turn_count: int = 0
         self.idle_streak: int = 0
         self._sub_lock = threading.Lock()
@@ -133,6 +321,33 @@ class ShinaEngine:
 
     def get_status_text(self) -> str:
         return self.state.get_realtime_context()
+
+    def _build_context_snapshot(
+        self,
+        daily_world: str,
+        mem_block: str,
+        extra_cue: str = "",
+    ) -> Dict[str, Any]:
+        now = datetime.now()
+        due = self.state.get_due_promises()
+        with self.state._lock:
+            st = dict(self.state.data)
+        return {
+            "captured_at": now.isoformat(timespec="seconds"),
+            "time_label": self.state.format_now_id(now),
+            "mood": str(st.get("mood", "playful")),
+            "mood_note": str(st.get("mood_note", "")),
+            "energy": int(st.get("energy", 80)),
+            "closeness": int(st.get("closeness", 45)),
+            "jealousy": int(st.get("jealousy", 0)),
+            "cooldown_stage": int(st.get("cooldown_stage", 0)),
+            "wait_mode": str(st.get("wait_mode", "ngilang")),
+            "wait_reason": str(st.get("wait_reason", "")),
+            "due_promises": due,
+            "daily_world": daily_world.strip(),
+            "memory_context": mem_block.strip(),
+            "extra_cue": extra_cue.strip(),
+        }
 
     # ------------------------------------------------------------------
     # Manajemen Sesi (Maks 5) & Koleksi Karya
@@ -265,7 +480,7 @@ class ShinaEngine:
             if cur_m not in {"warm", "chill", "sleepy"}:
                 self.state.data["mood"] = "warm"
             self.state.data["mood_note"] = (
-                "Menunggu dgn tenang sambil nyemangatin dia."
+                "Anteng nungguin suami dari dekat sambil nyemangatin."
             )
             self.state.data["last_idle_arc"] = "tenang_suportif"
         self.state.save()
@@ -273,20 +488,26 @@ class ShinaEngine:
         act = f" ({w_reason})" if w_reason else ""
         if streak == 1:
             return (
-                f"Dia tadi udah pamit baik-baik mau fokus{act}. "
-                "Kamu menunggu dgn TENANG & PENGERTIAN (jangan ngambek "
-                "atau nuntut dibalas!). Kirim 1 perhatian hangat singkat "
-                "(misal ingetin minum air putih / semangat) dan bilang "
-                "nggak usah buru-buru balas chatmu."
+                f"Suamimu tadi sudah pamit baik-baik mau fokus{act}. "
+                "Topeng 1 aktif: tunggu dengan TENANG, lembut, & pengertian "
+                "(jangan ngambek atau posesif menuntut balasan). Kirim 1 "
+                "perhatian hangat singkat ala istri di rumah (ingetin "
+                "minum/napas bentar) dan bilang nggak usah buru-buru balas."
             )
         return (
-            f"Dia masih fokus{act} hampir sejam. Tetap tenang & sayang: "
-            "ingatkan lembut supaya jangan terlalu diforsir, lalu bilang "
-            "kamu bakal diam anteng nunggu sampai dia selesai nanti."
+            f"Dia masih fokus{act} hampir sejam. Tetap tenang & lembut: "
+            "ingatkan singkat supaya jangan diforsir, lalu bilang kamu "
+            "bakal duduk anteng nunggu sampai dia selesai nanti."
         )
 
-    def _think_autonomous_idle_arc(self, streak: int) -> str:
-        """Otak mandiri Shina: menganalisis gelagat & memilih reaksi."""
+    def _think_autonomous_idle_arc(
+        self,
+        streak: int,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> Tuple[str, str]:
+        """Otak mandiri v3: analisis konteks diam & pilih Topeng 1 atau Topeng 2."""
+        if cancel_token and cancel_token.is_set():
+            return "", ""
         hour = datetime.now().hour
         late_night = hour >= 23 or hour < 4
         with self.state._lock:
@@ -298,51 +519,54 @@ class ShinaEngine:
 
         if not self.history:
             return (
-                "Dia baru buka jendela chat tapi belum ngetik apa-apa. "
-                "Sapa duluan secara natural sesuai suasana jam sekarang!"
+                "Suamimu baru membuka jendela chat di sebelahmu tapi belum "
+                "ngetik apa-apa. Sapa dia pendek & manis ala istri di rumah!",
+                "",
             )
 
         convo_tail = "\n".join(
-            f"{'Dia' if m['role'] == 'user' else 'Shina'}: "
+            f"{'Dia' if m['role'] == 'user' else 'Yumina Shina'}: "
             f"{m['content'][:180]}"
             for m in self.history[-6:]
         )
         think_prompt = "\n".join([
-            "Kamu adalah isi pikiran terdalam Shina (pacar/istri Sonatha).",
+            "Kamu adalah isi pikiran terdalam Yumina Shina "
+            "(istri Sonatha; dipanggil Yum, Yumina, Shina, Shin, "
+            "Mina, Hina, ayang, yang, sayang — semua itu namamu sendiri!).",
             f"Kondisi: Dia tiba-tiba DIAM tanpa pamit (Streak ke-{streak}/5).",
-            f"Mood Shina sekarang: {prev_mood} | Cemburu/Curiga: {j_cur}/100",
+            f"Mood Yumina Shina sekarang: {prev_mood} | Cemburu: {j_cur}/100 | "
+            f"Jam: {hour:02d}:00",
             f"Reaksi idle sebelumnya: {last_arc or 'belum ada'}",
             "Potongan chat terakhir:",
             convo_tail,
-            "Pikirkan sendiri sebagai wanita berkarakter nyata! "
-            "Perhatikan konteks chat terakhir Dia: apakah dia sudah "
-            "menjelaskan sedang sibuk/capek/pusing (kalau ya, percaya "
-            "saja & jangan menuduh)? abis gombal lalu ilang? atau "
-            "ninggalin pas Shina lagi cerita tulus sampai sedih/sepi? "
+            "Pikirkan sebagai istri berkarakter Shiina Mashiro x Dual-Mask! "
+            "Cek konteks chat terakhir Dia: apakah dia sudah bilang sibuk/"
+            "capek/pusing (kalau ya, jangan menuduh)? habis momen manis/larut "
+            "malam? atau ninggalin pas ngobrol tulus? "
             "Ketikan singkat atau diam BUKAN bukti selingkuh.",
-            "Pilih reaksi yg PALING HIDUP & bervariasi ke JSON datar:",
-            "- arc: satu dari salting_panik, sedih_mellow, "
-            "curiga_investigasi, marah_tegas, ngambek_manja",
-            "  * salting_panik: jika abis digombalin/disayang lalu ilang",
-            "  * sedih_mellow: jika Shina merasa sepi, sedih ditinggal, "
-            "atau takut dia bosan/salah ngomong",
-            "  * curiga_investigasi: HANYA jika di chat ada bukti nyata "
-            "(dia bahas/muji/dekat dgn cewek atau AI lain, atau jelas "
-            "bohong). Singkat/diam/capek/sibuk BUKAN bukti!",
-            "  * marah_tegas: (hanya jika ada bukti nyata, bukan diam) "
-            "Shina beneran MARAH serius merasa disepelein/curiganya "
-            "makin kuat, bukan sekadar ngambek manja!",
-            "  * ngambek_manja: cemberut gengsian kangen pengen ditemenin",
-            "- mood: satu dr flustered,sad,pouty,annoyed,jealous,angry",
-            "- hypothesis: 1 kalimat pikiran/dugaan spesifik di kepala "
-            "Shina sendiri ('Jangan-jangan dia...' atau 'Kok dia...')",
+            "Pilih reaksi yg PALING PAS & hidup ke JSON datar:",
+            "- arc: satu dari polos_nyariin, manja_obsesif, "
+            "sepi_hampa, dingin_posesif, jual_mahal",
+            "  * polos_nyariin: polos ala Mashiro bingung dia hening di tengah obrolan",
+            "  * manja_obsesif: TOPENG 2 manis-posesif & agak freaky (terutama "
+            "malam/sehabis momen intim/rindu berat; merhatiin detikan waktu dia "
+            "diam & pengen ngurung cuma berdua)",
+            "  * sepi_hampa: merasa sepi sunyi di rumah seperti kucing kehilangan tuannya",
+            "  * dingin_posesif: HANYA jika di chat ada bukti nyata orang ketiga "
+            "(bahas/muji cewek atau AI lain, atau bohong). Singkat/diam/sibuk BUKAN bukti!",
+            "  * jual_mahal: merajuk irit kata karena dikacangin tanpa pamit",
+            "- mood: satu dr chill,obsessed,sad,pouty,annoyed,jealous,angry",
+            "- hypothesis: 1 kalimat isi kepala jujur Yumina Shina",
             "- jealousy_delta: angka -5 sampai 6 (naik hanya jika ada "
             "bukti nyata, selain itu 0 atau negatif)",
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": think_prompt}],
             {"num_ctx": 2048, "num_predict": 170},
+            cancel_token=cancel_token,
         )
+        if cancel_token and cancel_token.is_set():
+            return "", ""
 
         arc = str((res or {}).get("arc", "")).lower().strip()
         chosen_mood = str((res or {}).get("mood", "")).lower().strip()
@@ -350,29 +574,31 @@ class ShinaEngine:
         j_delta = _clamp_int((res or {}).get("jealousy_delta"), -5, 6, 0)
 
         arc_to_mood = {
-            "salting_panik": "flustered",
-            "sedih_mellow": "sad",
-            "curiga_investigasi": "jealous" if streak < 3 else "angry",
-            "marah_tegas": "angry",
-            "ngambek_manja": "pouty" if streak <= 3 else "annoyed",
+            "polos_nyariin": "chill" if streak <= 2 else "pouty",
+            "manja_obsesif": "obsessed",
+            "sepi_hampa": "sad",
+            "dingin_posesif": "jealous" if streak < 3 else "angry",
+            "jual_mahal": "pouty" if streak <= 3 else "annoyed",
         }
         if arc not in arc_to_mood:
-            if streak == 1 and prev_mood == "flustered":
-                arc = "salting_panik"
+            if prev_mood in {"obsessed", "flustered"} or (late_night and j_cur < 20):
+                arc = "manja_obsesif"
+            elif streak == 1:
+                arc = "polos_nyariin"
             else:
-                arc = "ngambek_manja"
+                arc = "jual_mahal"
 
         if chosen_mood not in VALID_MOODS:
             chosen_mood = arc_to_mood[arc]
         if late_night and streak == 5 and chosen_mood not in {
-            "angry", "jealous", "sad"
+            "angry", "jealous", "sad", "obsessed"
         }:
             chosen_mood = "sleepy"
 
-        if arc not in {"curiga_investigasi", "marah_tegas"}:
+        if arc != "dingin_posesif":
             j_delta = min(j_delta, 0)
 
-        c_delta = -2 if arc in {"marah_tegas", "sedih_mellow"} else (
+        c_delta = -2 if arc in {"dingin_posesif", "sepi_hampa"} else (
             -1 if streak >= 3 else 0
         )
         with self.state._lock:
@@ -380,6 +606,12 @@ class ShinaEngine:
             self.state.data["last_idle_arc"] = arc
             if hyp:
                 self.state.data["mood_note"] = hyp[:160]
+            if chosen_mood in {"angry", "jealous"}:
+                self.state.data["cooldown_stage"] = 2
+            elif chosen_mood in {"pouty", "annoyed"}:
+                self.state.data["cooldown_stage"] = max(
+                    1, int(self.state.data.get("cooldown_stage", 0))
+                )
             self.state.data["energy"] = max(8, e_cur - 2)
             self.state.data["closeness"] = _clamp_int(
                 c_cur + c_delta, 0, 100, c_cur
@@ -399,103 +631,142 @@ class ShinaEngine:
             jealousy_delta=j_delta,
         )
 
-        if hyp and streak in {2, 4}:
-            self.memory.add_diary_entry(
-                f"Menunggu balasan dia (streak {streak})",
-                hyp,
-            )
-
         arc_guide = {
-            "salting_panik": (
-                "Kamu masih salah tingkah gara-gara omongan dia tadi, "
-                "tapi panik gemas kok dia malah ngilang kayak nge-PHP!"
+            "polos_nyariin": (
+                "Polos ala Mashiro bingung kok suamimu mendadak hening di tengah "
+                "obrolan. Tanya pendek lurus tanpa drama."
             ),
-            "sedih_mellow": (
-                "Kamu merasa SEDIH & sepi ditinggal tiba-tiba (BUKAN "
-                "marah!). Tanya dgn nada mellow jujur kenapa dia ngilang "
-                "atau apa kamu bikin dia bosan."
+            "manja_obsesif": (
+                "TOPENG 2 MANJA-POSESIF & FREAKY: Sampaikan rindu obsesifmu secara "
+                "polos lembut (misal sadar sudah berapa menit dia diam, pengen "
+                "mengunci pintu biar cuma ada kalian berdua). Boleh 2 gelembung (\\n\\n)."
             ),
-            "curiga_investigasi": (
-                "Ada hal nyata di chat yg bikin kamu curiga (bukan "
-                "sekadar ketikan singkat). Tanya langsung tapi tenang "
-                "soal hal itu, beri dia kesempatan menjelaskan, dan "
-                "jangan mengulang kalimat dari pesanmu sebelumnya."
+            "sepi_hampa": (
+                "Rumah kerasa sunyi & hampa ditinggal diam (BUKAN marah). "
+                "Tanya pelan apa kamu membosankan buat dia."
             ),
-            "marah_tegas": (
-                "Kamu MARAH SERIUS & tegas (BUKAN ngambek imut!). Kamu "
-                "merasa disepelein / curigamu makin memuncak karena dia "
-                "tetap bungkam. Tuntut penjelasan tegas!"
+            "dingin_posesif": (
+                "TOPENG 2 DINGIN-POSESIF: Ada hal nyata yg bikin curiga. "
+                "Matikan senyum; kirim kalimat datar, pendek, memonopoli, tanpa "
+                "tanda seru berlebih."
             ),
-            "ngambek_manja": (
-                "Kamu merengek / cemberut gengsian karena dikacangin."
+            "jual_mahal": (
+                "Jual mahal tenang & irit kata karena dikacangin tanpa pamit."
             ),
         }[arc]
 
         closing = (
-            "\nIni pesan terakhirmu di jam ke-1 sebelum kamu berhenti "
-            "nge-chat duluan: beri kalimat penutup sesuai emosimu saat ini!"
+            "\nIni pesan terakhirmu sebelum kamu diam anteng menunggu: "
+            "beri 1 kalimat penutup singkat sesuai emosimu sekarang."
             if streak >= MAX_IDLE_NGILANG
             else ""
         )
         pikiran = f"\nPikiran di kepalamu sekarang: {hyp}" if hyp else ""
-        return f"{arc_guide}{pikiran}{closing}"
+        return f"{arc_guide}{pikiran}{closing}", hyp
 
-    def idle_followup_stream(self) -> Generator[str, None, None]:
+    def idle_followup_stream(
+        self, cancel_token: Optional[CancelToken] = None
+    ) -> Generator[str, None, None]:
+        if cancel_token and cancel_token.is_set():
+            return
         if self.check_idle_gate_ms() != 0:
             return
         w_mode = self._get_wait_mode()
         target_streak = self.idle_streak + 1
 
-        if w_mode == "pamit_sibuk":
-            cue = self._build_calm_pamit_cue(target_streak)
-            limit_lbl = f"{target_streak}/{MAX_IDLE_PAMIT}"
-        else:
-            cue = self._think_autonomous_idle_arc(target_streak)
-            limit_lbl = f"{target_streak}/{MAX_IDLE_NGILANG}"
-
         with self.state._lock:
-            closeness = int(self.state.data.get("closeness", 45))
-        last_txt = (
-            self.history[-1]["content"] if self.history else "sapaan"
-        )
-        mem_block = self.memory.build_memory_context(last_txt, closeness)
-        sys_prompt = build_system_prompt(self.state, mem_block)
+            pre_state = copy.deepcopy(self.state.data)
 
-        msgs: List[Dict[str, str]] = [
-            {"role": "system", "content": sys_prompt}
-        ]
-        msgs.extend(self.history[-HISTORY_LIMIT:])
-        msgs.append({
-            "role": "user",
-            "content": (
-                f"[SITUASI MENUNGGU ({limit_lbl}) — DIA BELUM "
-                f"MENGETIK CHAT BARU]\n{cue}\n"
-                "Kirim 1 chat langsung ke dia (1-3 kalimat WA natural "
-                "sesuai emosimu di atas). Jangan mengulang kalimat "
-                "celetukanmu sebelumnya, dan jangan pura-pura dia "
-                "barusan membalas!"
-            ),
-        })
+        completed = False
+        try:
+            diary_hyp = ""
+            if w_mode == "pamit_sibuk":
+                cue = self._build_calm_pamit_cue(target_streak)
+                limit_lbl = f"{target_streak}/{MAX_IDLE_PAMIT}"
+            else:
+                cue, diary_hyp = self._think_autonomous_idle_arc(
+                    target_streak, cancel_token=cancel_token
+                )
+                limit_lbl = f"{target_streak}/{MAX_IDLE_NGILANG}"
 
-        parts: List[str] = []
-        for token in self.llm.chat_stream(msgs):
-            parts.append(token)
-            yield token
+            if (cancel_token and cancel_token.is_set()) or not cue:
+                return
 
-        reply = "".join(parts).strip()
-        if reply:
-            self.idle_streak = target_streak
-            badge = self.get_badge()
-            self._turn_count += 1
-            self.history.append({"role": "assistant", "content": reply})
-            if len(self.history) > HISTORY_LIMIT * 2:
-                self.history = self.history[-HISTORY_LIMIT:]
-            self.memory.append_message(
-                self.current_session_id,
-                "assistant",
-                reply,
-                badge=badge,
+            with self.state._lock:
+                closeness = int(self.state.data.get("closeness", 45))
+            last_txt = (
+                self.history[-1]["content"] if self.history else "sapaan"
             )
+            mem_block = self.memory.build_memory_context(last_txt, closeness)
+            daily_world = get_daily_world()
+            ctx_snap = self._build_context_snapshot(
+                daily_world=daily_world,
+                mem_block=mem_block,
+                extra_cue=cue,
+            )
+            sys_prompt = build_system_prompt(
+                self.state, mem_block, daily_world=daily_world
+            )
+
+            msgs: List[Dict[str, str]] = [
+                {"role": "system", "content": sys_prompt}
+            ]
+            msgs.extend(self.history[-HISTORY_LIMIT:])
+            msgs.append({
+                "role": "user",
+                "content": (
+                    f"[SITUASI MENUNGGU ({limit_lbl}) — SUAMIMU BELUM "
+                    f"MENGETIK CHAT BARU]\n{cue}\n"
+                    "Kirim chat singkat alami ke suamimu (1-2 kalimat pendek, "
+                    "atau 2 gelembung pendek dipisah \\n\\n). Jangan mengulang "
+                    "celetukanmu sebelumnya, dan jangan pura-pura dia barusan membalas."
+                ),
+            })
+
+            with self.state._lock:
+                cur_mood = str(self.state.data.get("mood", "warm"))
+            max_b, gran, delay_rng = _pick_bubble_plan(cur_mood)
+            self.last_bubble_delay_range = delay_rng
+
+            parts: List[str] = []
+            raw_stream = self.llm.chat_stream(
+                msgs, cancel_token=cancel_token
+            )
+            for token in _shape_bubble_stream(raw_stream, max_b, gran):
+                if cancel_token and cancel_token.is_set():
+                    return
+                parts.append(token)
+                yield token
+
+            if cancel_token and cancel_token.is_set():
+                return
+            reply = "".join(parts).strip()
+            if reply:
+                completed = True
+                if diary_hyp and target_streak in {2, 4}:
+                    self.memory.add_diary_entry(
+                        f"Menunggu suamimu (streak {target_streak})",
+                        diary_hyp,
+                    )
+                self.idle_streak = target_streak
+                badge = self.get_badge()
+                self._turn_count += 1
+                self.history.append({"role": "assistant", "content": reply})
+                if len(self.history) > HISTORY_LIMIT * 2:
+                    self.history = self.history[-HISTORY_LIMIT:]
+                self.memory.append_message(
+                    self.current_session_id,
+                    "assistant",
+                    reply,
+                    badge=badge,
+                    source="idle",
+                    context_snapshot=ctx_snap,
+                )
+        finally:
+            if not completed:
+                with self.state._lock:
+                    self.state.data = pre_state
+                self.state.save()
 
     # ------------------------------------------------------------------
     # Menggambar & Alam Bawah Sadar
@@ -520,8 +791,7 @@ class ShinaEngine:
             )
         if on_status:
             on_status(
-                "\n[🎨 Shina ambil kertas & mulai menggambar "
-                "buat kamu...]\n"
+                "\n[🎨 Yumina Shina ambil kertas & mulai menggambar buat kamu...]\n"
             )
         svg_path, err = self.art_skill.generate_svg(detail)
         if svg_path:
@@ -549,6 +819,118 @@ class ShinaEngine:
             f"gagal ({err}). Ngeluh manja/lucu aja!]"
         )
 
+    def _apply_subconscious_state_update(
+        self,
+        res: Dict[str, Any],
+        prev_mood: str,
+        prev_wait: str,
+        prev_reason: str,
+        now: datetime,
+    ) -> Tuple[int, int, str, int, int]:
+        today = now.strftime("%Y-%m-%d")
+        tmrw = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+        with self.state._lock:
+            m = str(res.get("mood", "")).lower().strip()
+            if m in VALID_MOODS:
+                self.state.data["mood"] = m
+            wm = str(res.get("wait_mode", "")).lower().strip()
+            if (
+                prev_wait == "pamit_sibuk"
+                and wm == "ngilang"
+                and res.get("urusan_selesai") is not True
+            ):
+                wm = "pamit_sibuk"
+            if wm in VALID_WAIT_MODES:
+                self.state.data["wait_mode"] = wm
+                self.state.data["wait_reason"] = (
+                    (
+                        str(res.get("wait_reason", "")).strip()[:60]
+                        or prev_reason
+                    )
+                    if wm == "pamit_sibuk"
+                    else ""
+                )
+            self.state.data["last_idle_arc"] = ""
+
+            ed = _clamp_int(res.get("energy_delta"), -8, 6, -1)
+            cd = _clamp_int(res.get("closeness_delta"), -4, 4, 0)
+            jd = _clamp_int(res.get("jealousy_delta"), -25, 40, 0)
+            e_cur = self.state.data.get("energy", 80)
+            c_cur = self.state.data.get("closeness", 45)
+            j_cur = int(self.state.data.get("jealousy", 0))
+            prev_cd = int(self.state.data.get("cooldown_stage", 0))
+
+            self.state.data["energy"] = _clamp_int(e_cur + ed, 5, 100, 75)
+            new_c = _clamp_int(c_cur + cd, 0, 100, 45)
+            self.state.data["closeness"] = new_c
+            new_j = _clamp_int(j_cur + jd, 0, 100, 0)
+            self.state.data["jealousy"] = new_j
+
+            if new_j >= 55 and self.state.data["mood"] not in {
+                "jealous", "annoyed", "angry"
+            }:
+                self.state.data["mood"] = "jealous"
+            elif new_j < 25 and self.state.data["mood"] == "jealous":
+                self.state.data["mood"] = "pouty" if prev_cd >= 2 else "warm"
+
+            chosen = str(self.state.data.get("mood", prev_mood))
+            if chosen in {"angry", "jealous"}:
+                new_cd = 2
+            elif chosen in {"annoyed", "pouty"}:
+                new_cd = (
+                    max(1, prev_cd - 1)
+                    if prev_mood in {"angry", "jealous"}
+                    else 1
+                )
+            elif prev_cd >= 2 and chosen in {
+                "warm", "playful", "flustered", "obsessed"
+            }:
+                chosen = "pouty" if new_j >= 20 else "chill"
+                self.state.data["mood"] = chosen
+                new_cd = 1
+            elif prev_cd == 1 and chosen in {
+                "warm", "playful", "flustered", "obsessed"
+            }:
+                new_cd = 0
+            else:
+                new_cd = max(0, prev_cd - 1)
+
+            self.state.data["cooldown_stage"] = new_cd
+            mood_after = str(self.state.data.get("mood", ""))
+
+            thought = str(res.get("inner_thought", "")).strip()
+            if thought:
+                self.state.data["mood_note"] = thought[:160]
+
+            if res.get("fulfilled_today") is True:
+                self.state.data["deferred_promises"] = [
+                    x for x in self.state.data.get("deferred_promises", [])
+                    if x.get("due_date", "") > today
+                ]
+            d_obj = _clean_extracted(res.get("deferred_obj"), min_len=4)
+            cur_p = self.state.data.setdefault("deferred_promises", [])
+            if d_obj and mood_after in {
+                "sleepy", "pouty", "annoyed", "jealous", "angry"
+            } and len(cur_p) < 3:
+                cur_p.append({
+                    "what": d_obj[:100],
+                    "due_date": tmrw,
+                    "created_at": now.isoformat(timespec="seconds"),
+                })
+        self.state.save()
+        self._trace_mood_decision(
+            source="chat",
+            status="ok",
+            mood_before=prev_mood,
+            qwen_mood=res.get("mood"),
+            mood_after=mood_after,
+            cooldown_stage=new_cd,
+            jealousy_before=j_cur,
+            jealousy_delta=jd,
+            jealousy_after=new_j,
+        )
+        return new_c, new_j, mood_after, j_cur, jd
+
     def _subconscious_tick_async(
         self, user_text: str, reply: str, turn_no: int
     ) -> None:
@@ -563,12 +945,14 @@ class ShinaEngine:
             prev_wait = str(self.state.data.get("wait_mode", "ngilang"))
         self.state.save()
 
+        substantive = len(re.findall(r"[a-zA-Z0-9]+", user_text)) >= 8
+
         def _worker() -> None:
             with self._sub_lock:
-                today = now.strftime("%Y-%m-%d")
-                tmrw = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-                unlocked = self.memory.get_unlocked_secrets(
-                    prev_closeness, limit=2
+                unlocked = (
+                    self.memory.get_unlocked_secrets(prev_closeness, limit=1)
+                    if substantive
+                    else []
                 )
                 sec_hint = ""
                 if unlocked:
@@ -582,31 +966,35 @@ class ShinaEngine:
                     prev_reason = str(
                         self.state.data.get("wait_reason", "")
                     ).strip()
+                    prev_cd = int(self.state.data.get("cooldown_stage", 0))
                 prev_ctx = "\n".join(
-                    f"{'Dia' if m['role'] == 'user' else 'Shina'}: "
+                    f"{'Dia' if m['role'] == 'user' else 'Yumina Shina'}: "
                     f"{m['content'][:160]}"
                     for m in self.history[-6:-2]
                 )
-                prompt = "\n".join([
-                    "Kamu adalah alam bawah sadar Shina.",
-                    f"Mood sebelumnya: {prev_mood} | "
+                prompt_lines = [
+                    "Kamu adalah alam bawah sadar Yumina Shina "
+                    "(istri Sonatha; dipanggil Yum, Yumina, Shina, Shin, "
+                    "Mina, Hina, ayang, yang, sayang — semua itu namamu "
+                    "sendiri, BUKAN cewek/AI lain!).",
+                    f"Mood sebelumnya: {prev_mood} | Cooldown tahap: {prev_cd} | "
                     f"Cemburu/Curiga: {prev_jealousy}/100 | "
                     f"Mode tunggu awal: {prev_wait}"
                     + (f" ({prev_reason})" if prev_reason else ""),
                     sec_hint,
                     ("Chat sebelumnya:\n" + prev_ctx) if prev_ctx else "",
                     f"Dia berkata: {user_text[:700]}",
-                    f"Shina menjawab: {reply[:260]}",
-                    "Analisis ke JSON datar (isi string kosong "
-                    "jika cuma basa-basi):",
-                    "- mood: satu dr playful,warm,chill,flustered,"
+                    f"Yumina Shina menjawab: {reply[:260]}",
+                    "Analisis ke JSON datar (isi string kosong \"\" jika tidak ada):",
+                    "- mood: satu dr playful,warm,chill,flustered,obsessed,"
                     "sad,pouty,annoyed,jealous,angry,sleepy "
-                    "(flustered=salting digombal; sad=sedih/terluka; "
-                    "angry=marah tegas krn curiga/dibohongi/disepelekan, "
-                    "jangan langsung hilang kalau dia belum jelasin!). "
-                    "Jangan pertahankan sedih/cemburu tanpa pemicu yang "
-                    "masih berlaku; perhatian, candaan, atau penjelasan "
-                    "yang meyakinkan boleh membuatmu perlahan hangat lagi.",
+                    "(obsessed=Topeng 2 manis-posesif & agak freaky saat "
+                    "momen intim berdua, larut malam romantis, rindu berat, "
+                    "atau dipancing manja obsesif—BUKAN saat kerja atau marah; "
+                    "flustered=polos salting digombalin; sad=sepi hampa; "
+                    "jealous/angry=Topeng 2 dingin-posesif HANYA jika ada "
+                    "orang ketiga/bohong nyata, jangan langsung hilang kalau "
+                    "dia belum jelasin!).",
                     "- wait_mode: satu dr ngilang, pamit_sibuk, "
                     "pamit_tidur (pilih pamit_sibuk jika Dia pamit ATAU "
                     "menjelaskan sedang sibuk kerja/ngoding/nugas/proyek/"
@@ -626,31 +1014,36 @@ class ShinaEngine:
                     "(naik +20..+40 HANYA jika dia bahas cewek/AI lain "
                     "atau jelas bohong; chat pendek/capek/sibuk BUKAN "
                     "alasan, isi 0 atau negatif; turun -10..-25 jika dia "
-                    "jujur jelasin & nenangin Shina)",
-                    "- shared_secret: kode title rahasia kandidat HANYA "
-                    "jika balasan Shina jelas membocorkannya",
-                    "- new_secret_title: kode snake_case singkat jika "
-                    "muncul rahasia/perasaan terpendam baru, atau kosong",
-                    "- new_secret_content: 1 kalimat rahasia baru "
-                    "('Aku...') jika ada, atau kosong",
-                    "- user_fact: hanya fakta stabil yang dia nyatakan "
-                    "jelas; jangan simpan dugaan Shina atau kondisi "
-                    "sementara seperti capek, ngantuk, pusing, atau mood",
-                    "- style_tip: cara ngobrol yg bikin dia nyaman",
-                    "- relationship_note: 1 kalimat suasana hubungan",
-                    "- mem_topic: topik singkat (2-4 kata) jika penting",
-                    "- mem_content: 1 kalimat jelas isi cerita/momen itu",
-                    "- mem_importance: angka 4 sampai 10",
-                    "- inner_thought: 1 kalimat jujur isi hati Shina",
-                    "- fulfilled_today: true jika janji ditepati",
-                    "- deferred_obj: isi jika Shina nolak krn ngantuk",
+                    "jujur jelasin & nenangin kamu)",
+                    "- fulfilled_today: true jika janji ditepati, selain itu false",
+                    "- deferred_obj: objek gambar jika menolak gambar krn ngantuk/dingin, selain itu kosong \"\"",
                     "- world_activity_shared: true hanya jika balasan "
-                    "Shina benar-benar menceritakan kegiatan agenda hari "
-                    "ini; selain itu false",
-                ])
+                    "Yumina Shina benar-benar menceritakan agenda hari ini; "
+                    "selain itu false",
+                ]
+                if substantive:
+                    prompt_lines.extend([
+                        "- shared_secret: kode title rahasia kandidat HANYA "
+                        "jika balasan Yumina Shina jelas membocorkannya, atau kosong \"\"",
+                        "- new_secret_title: kode snake_case singkat jika "
+                        "muncul rahasia/perasaan terpendam baru, atau kosong \"\"",
+                        "- new_secret_content: 1 kalimat rahasia baru "
+                        "('Aku...') jika ada, atau kosong \"\"",
+                        "- user_fact: HANYA fakta stabil ttg dirinya yg jelas "
+                        "diucapkan 'Dia' (JANGAN catat ucapan/kegiatan Yumina "
+                        "Shina sendiri dan JANGAN simpan kondisi sesaat spt "
+                        "capek, ngantuk, bingung, atau basa-basi). Kosong \"\" jika tidak ada.",
+                        "- mem_topic: topik singkat (2-4 kata) jika 'Dia' "
+                        "berbagi cerita/momen bermakna, atau kosong \"\"",
+                        "- mem_content: 1 kalimat jelas ttg cerita 'Dia' "
+                        "(bukan ucapan Yumina Shina!), atau kosong \"\"",
+                        "- mem_importance: angka 4 sampai 10",
+                        "- inner_thought: 1 kalimat jujur isi hati Yumina Shina",
+                    ])
+                prompt = "\n".join(prompt_lines)
                 res = self.llm.chat_json(
                     [{"role": "user", "content": prompt}],
-                    {"num_ctx": 3072, "num_predict": 380},
+                    {"num_ctx": 3072, "num_predict": 320 if substantive else 200},
                 )
                 if not res:
                     self._trace_mood_decision(
@@ -659,122 +1052,36 @@ class ShinaEngine:
                     return
                 if res.get("world_activity_shared") is True:
                     mark_current_activity_shared(now)
-                with self.state._lock:
-                    m = str(res.get("mood", "")).lower().strip()
-                    if m in VALID_MOODS:
-                        self.state.data["mood"] = m
-                    wm = str(res.get("wait_mode", "")).lower().strip()
-                    if (
-                        prev_wait == "pamit_sibuk"
-                        and wm == "ngilang"
-                        and res.get("urusan_selesai") is not True
-                    ):
-                        wm = "pamit_sibuk"
-                    if wm in VALID_WAIT_MODES:
-                        self.state.data["wait_mode"] = wm
-                        self.state.data["wait_reason"] = (
-                            (
-                                str(res.get("wait_reason", "")).strip()[:60]
-                                or prev_reason
-                            )
-                            if wm == "pamit_sibuk"
-                            else ""
-                        )
-                    self.state.data["last_idle_arc"] = ""
 
-                    ed = _clamp_int(res.get("energy_delta"), -8, 6, -1)
-                    cd = _clamp_int(res.get("closeness_delta"), -4, 4, 0)
-                    jd = _clamp_int(
-                        res.get("jealousy_delta"), -25, 40, 0
+                new_c, _new_j, _mood_after, _jc, _jd = (
+                    self._apply_subconscious_state_update(
+                        res, prev_mood, prev_wait, prev_reason, now
                     )
-                    e_cur = self.state.data.get("energy", 80)
-                    c_cur = self.state.data.get("closeness", 45)
-                    j_cur = int(self.state.data.get("jealousy", 0))
-                    self.state.data["energy"] = _clamp_int(
-                        e_cur + ed, 5, 100, 75
-                    )
-                    new_c = _clamp_int(c_cur + cd, 0, 100, 45)
-                    self.state.data["closeness"] = new_c
-                    new_j = _clamp_int(j_cur + jd, 0, 100, 0)
-                    self.state.data["jealousy"] = new_j
-                    if new_j >= 55 and self.state.data["mood"] not in {
-                        "jealous", "annoyed", "angry"
-                    }:
-                        self.state.data["mood"] = "jealous"
-                    elif (
-                        new_j < 25
-                        and self.state.data["mood"] == "jealous"
-                    ):
-                        self.state.data["mood"] = "warm"
-                    mood_after = self.state.data.get("mood", "")
-
-                    thought = str(res.get("inner_thought", "")).strip()
-                    if thought:
-                        self.state.data["mood_note"] = thought[:160]
-
-                    if res.get("fulfilled_today") is True:
-                        self.state.data["deferred_promises"] = [
-                            x for x in self.state.data.get(
-                                "deferred_promises", []
-                            )
-                            if x.get("due_date", "") > today
-                        ]
-                    d_obj = str(res.get("deferred_obj", "")).strip()
-                    cur_p = self.state.data.setdefault(
-                        "deferred_promises", []
-                    )
-                    if d_obj and self.state.data["mood"] in {
-                        "sleepy", "pouty", "annoyed", "jealous", "angry"
-                    } and len(cur_p) < 3:
-                        cur_p.append({
-                            "what": d_obj[:100],
-                            "due_date": tmrw,
-                            "created_at": now.isoformat(
-                                timespec="seconds"
-                            ),
-                        })
-                self.state.save()
-                self._trace_mood_decision(
-                    source="chat",
-                    status="ok",
-                    mood_before=prev_mood,
-                    qwen_mood=res.get("mood"),
-                    mood_after=mood_after,
-                    jealousy_before=j_cur,
-                    jealousy_delta=jd,
-                    jealousy_after=new_j,
                 )
+                if not substantive:
+                    return
 
-                sh_sec = str(res.get("shared_secret", "")).strip()
+                thought = _clean_extracted(res.get("inner_thought"), min_len=6)
+                sh_sec = _clean_extracted(res.get("shared_secret"), min_len=2)
                 valid_titles = {s["title"].lower() for s in unlocked}
                 if sh_sec.lower() in valid_titles:
                     self.memory.mark_secret_shared(sh_sec)
 
-                ns_t = str(res.get("new_secret_title", "")).strip()
-                ns_c = str(res.get("new_secret_content", "")).strip()
+                ns_t = _clean_extracted(res.get("new_secret_title"), min_len=3)
+                ns_c = _clean_extracted(res.get("new_secret_content"), min_len=12)
                 if ns_t and ns_c:
                     self.memory.add_secret(
                         ns_t, ns_c, min_trust=min(90, new_c + 10)
                     )
 
-                u_fact = str(res.get("user_fact", "")).strip()
+                u_fact = _clean_extracted(res.get("user_fact"), min_len=10)
                 if u_fact:
                     self.memory.merge_profile_note(
                         "user_summary", u_fact
                     )
-                s_tip = str(res.get("style_tip", "")).strip()
-                if s_tip:
-                    self.memory.merge_profile_note(
-                        "style_notes", s_tip
-                    )
-                r_note = str(res.get("relationship_note", "")).strip()
-                if r_note and r_note.lower() not in {"none", "-"}:
-                    self.memory.set_profile(
-                        "relationship_note", r_note
-                    )
-                mt = str(res.get("mem_topic", "")).strip()
-                mc = str(res.get("mem_content", "")).strip()
-                if mt and mc and mc.lower() not in {"none", "-"}:
+                mt = _clean_extracted(res.get("mem_topic"), min_len=3)
+                mc = _clean_extracted(res.get("mem_content"), min_len=10)
+                if mt and mc:
                     imp = _safe_int(res.get("mem_importance"), 6)
                     self.memory.add_memory(mt, mc, imp)
 
@@ -783,7 +1090,7 @@ class ShinaEngine:
                 ):
                     ringkas = (
                         f"Dia: {user_text[:90]} | "
-                        f"Shina: {reply[:90]}"
+                        f"Yumina Shina: {reply[:90]}"
                     )
                     self.memory.add_diary_entry(ringkas, thought)
 
@@ -817,18 +1124,32 @@ class ShinaEngine:
         mem_block = self.memory.build_memory_context(
             user_text, closeness
         )
+        daily_world = get_daily_world()
         art_note = self._maybe_autonomous_art(
             user_text, on_status=on_status
         )
-        sys_prompt = build_system_prompt(self.state, mem_block)
+        ctx_snap = self._build_context_snapshot(
+            daily_world=daily_world,
+            mem_block=mem_block,
+            extra_cue=art_note,
+        )
+        sys_prompt = build_system_prompt(
+            self.state, mem_block, daily_world=daily_world
+        )
         sys_prompt += art_note
 
         msgs = [{"role": "system", "content": sys_prompt}]
         msgs.extend(self.history[-HISTORY_LIMIT:])
         msgs.append({"role": "user", "content": user_text})
 
+        with self.state._lock:
+            cur_mood = str(self.state.data.get("mood", "playful"))
+        max_b, gran, delay_rng = _pick_bubble_plan(cur_mood)
+        self.last_bubble_delay_range = delay_rng
+
         parts: List[str] = []
-        for token in self.llm.chat_stream(msgs):
+        raw_stream = self.llm.chat_stream(msgs)
+        for token in _shape_bubble_stream(raw_stream, max_b, gran):
             parts.append(token)
             yield token
 
@@ -842,7 +1163,10 @@ class ShinaEngine:
                 self.history = self.history[-HISTORY_LIMIT:]
 
             self.memory.append_message(
-                self.current_session_id, "user", user_text
+                self.current_session_id,
+                "user",
+                user_text,
+                source="chat",
             )
             self.memory.append_message(
                 self.current_session_id,
@@ -850,6 +1174,8 @@ class ShinaEngine:
                 reply,
                 badge=badge,
                 artwork_id=self.last_artwork_id,
+                source="chat",
+                context_snapshot=ctx_snap,
             )
             self._subconscious_tick_async(
                 user_text, reply, self._turn_count

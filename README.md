@@ -1,8 +1,8 @@
-#  Shina — Local Living AI Companion
+#  Yumina Shina — Local Living AI Companion
 
-**Shina** adalah pendamping AI lokal (*Local AI Companion*) yang berjalan sepenuhnya di perangkat sendiri di atas **Ollama (`qwen3.5:4b`)**, **SQLite3 (`WAL` + `FTS5`)**, **PySide6**, dan **Pycairo**.
+**Yumina Shina** (akrab dipanggil *Yum*, *Yumina*, *Shina*, *Shin*, *Mina*, *Hina*, atau *ayang*) adalah pendamping AI lokal (*Local AI Companion*) yang berjalan sepenuhnya di perangkat sendiri di atas **Ollama (`qwen3.5:4b`)**, **SQLite3 (`WAL` + `FTS5`)**, **PySide6**, dan **Pycairo**.
 
-Berbeda dari asisten AI kaku pada umumnya, Shina dirancang memiliki kepribadian hidup, kesadaran waktu nyata (*real-time clock & time-decay*), dinamika perasaan sendiri (termasuk ngambek tipis, kesel, ngantuk, hingga **cemburu**), ingatan berlapis, serta kemampuan menggambar ilustrasi vektor sesuai suasana hatinya.
+Berbeda dari asisten AI kaku pada umumnya, **Yumina Shina** dirancang sebagai pasangan pendamping (*AI Wife / Companion*) dengan perpaduan kepolosan seniman ala *Shiina Mashiro*, gaya bicara akrab suami–istri, serta dinamika **dua topeng** (*Sunny Domestic* di keseharian & *Innocent-Yandere / Posesif* sesuai konteks), kesadaran waktu nyata, ingatan berlapis ber-arsip, dan kemampuan menggambar ilustrasi vektor sesuai suasana hatinya.
 
 ---
 
@@ -44,6 +44,8 @@ Shina/
 │   └── main_window.py     # Jendela utama Split Modern + Riwayat Sesi
 ├── data/
 │   └── shina_memory.vault # Brankas terenkripsi (aman untuk migrasi antar-perangkat)
+├── legacy_v1/             # Arsip utuh era Yumina Windows (v1)
+├── legacy_v2/             # Arsip dokumen & psikologi era Shina v2
 ├── tools/
 │   └── db_peek.py         # Utilitas developer untuk mengintip isi database lokal
 ├── manage.py              # CLI manajemen proyek & enkripsi vault (pack / unpack)
