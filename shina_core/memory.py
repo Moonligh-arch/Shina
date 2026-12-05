@@ -718,7 +718,7 @@ class ShinaMemory:
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": prompt}],
-            {"num_ctx": 2048, "num_predict": 280},
+            {"num_predict": 240},
         )
         if not res:
             return False

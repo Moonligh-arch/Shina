@@ -71,6 +71,11 @@ class ShinaState:
             "last_idle_arc": "",
             "last_interaction_at": None,
             "deferred_promises": [],
+            "drowsiness": 0,
+            "is_asleep": False,
+            "fell_asleep_at": None,
+            "morning_greet_pending": False,
+            "last_morning_greet_date": "",
         }
 
     def _load(self) -> Dict[str, Any]:
@@ -88,6 +93,16 @@ class ShinaState:
             base["wait_mode"] = "ngilang"
         base["cooldown_stage"] = _clamp_int(
             base.get("cooldown_stage", 0), 0, 2, 0
+        )
+        base["drowsiness"] = _clamp_int(
+            base.get("drowsiness", 0), 0, 100, 0
+        )
+        base["is_asleep"] = bool(base.get("is_asleep", False))
+        base["morning_greet_pending"] = bool(
+            base.get("morning_greet_pending", False)
+        )
+        base["last_morning_greet_date"] = str(
+            base.get("last_morning_greet_date", "") or ""
         )
         return base
 
@@ -174,15 +189,196 @@ class ShinaState:
             except ValueError:
                 pass
 
-        if now.hour < 4 or (now.hour == 23 and now.minute >= 30):
-            self.data["energy"] = min(self.data["energy"], 35)
-            if self.data["mood"] not in {
-                "annoyed", "pouty", "angry", "jealous", "sad", "obsessed"
-            }:
-                self.data["mood"] = "sleepy"
-                self.data["mood_note"] = (
-                    "Udah larut banget, mata udah sayu pengen nyender."
-                )
+        self.sync_sleep_cycle(now=now, save_if_changed=False)
+
+    @staticmethod
+    def _late_night_drowsiness_floor(now: datetime, energy: int) -> int:
+        hm = now.hour * 60 + now.minute
+        if hm >= 21 * 60 + 30 and hm < 22 * 60 + 30:
+            floor = 30
+        elif hm >= 22 * 60 + 30 and hm < 23 * 60:
+            floor = 50
+        elif hm >= 23 * 60 and hm < 23 * 60 + 30:
+            floor = 65
+        elif hm >= 23 * 60 + 30:
+            floor = 78
+        elif hm < 90:
+            floor = 86
+        elif hm < 5 * 60:
+            floor = 94
+        else:
+            return 0
+        if energy <= 35:
+            floor = min(100, floor + 10)
+        return floor
+
+    def sync_sleep_cycle(
+        self,
+        now: Optional[datetime] = None,
+        save_if_changed: bool = True,
+    ) -> bool:
+        """Kelola persentase kantuk bertahap, ketiduran, bangun, & sapa pagi."""
+        now = now or datetime.now()
+        today = now.strftime("%Y-%m-%d")
+        hm = now.hour * 60 + now.minute
+        is_night = hm >= 21 * 60 + 30 or now.hour < 5
+        is_morning = 5 <= now.hour <= 11
+        changed = False
+
+        with self._lock:
+            before = json.dumps(self.data, sort_keys=True, ensure_ascii=False)
+            drow = _clamp_int(self.data.get("drowsiness", 0), 0, 100, 0)
+            asleep = bool(self.data.get("is_asleep", False))
+            energy = _clamp_int(self.data.get("energy", 80), 0, 100, 80)
+            mood = str(self.data.get("mood", "playful"))
+            jealousy = _clamp_int(self.data.get("jealousy", 0), 0, 100, 0)
+            w_mode = str(self.data.get("wait_mode", "ngilang"))
+            last_iso = self.data.get("last_interaction_at")
+            asleep_iso = self.data.get("fell_asleep_at")
+            last_greet = str(
+                self.data.get("last_morning_greet_date", "") or ""
+            )
+
+            new_day = False
+            if last_iso:
+                try:
+                    new_day = (
+                        datetime.fromisoformat(str(last_iso)).date()
+                        < now.date()
+                    )
+                except ValueError:
+                    new_day = False
+
+            hours_asleep = 0.0
+            if asleep and asleep_iso:
+                try:
+                    hours_asleep = (
+                        now - datetime.fromisoformat(str(asleep_iso))
+                    ).total_seconds() / 3600
+                except ValueError:
+                    hours_asleep = 0.0
+
+            if not is_night:
+                woke_up = asleep and (is_morning or hours_asleep >= 4.0)
+                if woke_up:
+                    self.data["is_asleep"] = False
+                    self.data["drowsiness"] = 0
+                    self.data["energy"] = max(energy, 85)
+                    if w_mode == "pamit_tidur":
+                        self.data["wait_mode"] = "ngilang"
+                        self.data["wait_reason"] = ""
+                    if mood in {
+                        "sleepy", "warm", "chill",
+                        "flustered", "obsessed", "playful",
+                    }:
+                        self.data["mood"] = "warm"
+                        self.data["mood_note"] = (
+                            "Baru bangun tidur dan masih anget nyariin suamimu."
+                        )
+                elif asleep:
+                    self.data["is_asleep"] = False
+                    self.data["drowsiness"] = 10
+                elif drow > 0:
+                    self.data["drowsiness"] = 0
+                    if mood == "sleepy":
+                        self.data["mood"] = "warm" if is_morning else "chill"
+
+                if (
+                    is_morning
+                    and last_greet != today
+                    and (
+                        woke_up
+                        or w_mode == "pamit_tidur"
+                        or bool(asleep_iso)
+                        or new_day
+                    )
+                ):
+                    self.data["morning_greet_pending"] = True
+                    if w_mode == "pamit_tidur":
+                        self.data["wait_mode"] = "ngilang"
+                        self.data["wait_reason"] = ""
+            else:
+                floor = self._late_night_drowsiness_floor(now, energy)
+                drow = max(drow, floor)
+                self.data["drowsiness"] = drow
+                if hm >= 23 * 60 + 30 or now.hour < 5:
+                    self.data["energy"] = min(energy, 35)
+                if drow >= 70 and mood not in {
+                    "annoyed", "pouty", "angry", "jealous", "sad", "obsessed"
+                }:
+                    self.data["mood"] = "sleepy"
+                    self.data["mood_note"] = (
+                        "Udah larut banget, mata udah sayu pengen merem."
+                    )
+                if (
+                    not asleep
+                    and drow >= 92
+                    and now.hour < 5
+                    and jealousy < 35
+                    and last_iso
+                ):
+                    try:
+                        mins_away = (
+                            now - datetime.fromisoformat(str(last_iso))
+                        ).total_seconds() / 60
+                    except ValueError:
+                        mins_away = 0.0
+                    if mins_away >= 20:
+                        self.data["is_asleep"] = True
+                        self.data["fell_asleep_at"] = now.isoformat(
+                            timespec="seconds"
+                        )
+                        self.data["mood"] = "sleepy"
+                        self.data["mood_note"] = (
+                            "Ketiduran pulas di sebelahmu..."
+                        )
+
+            after = json.dumps(self.data, sort_keys=True, ensure_ascii=False)
+            changed = before != after
+
+        if changed and save_if_changed:
+            self.save()
+        return changed
+
+    def bump_drowsiness(self, delta: int) -> int:
+        with self._lock:
+            cur = _clamp_int(self.data.get("drowsiness", 0), 0, 100, 0)
+            nxt = _clamp_int(cur + delta, 0, 100, cur)
+            self.data["drowsiness"] = nxt
+        self.save()
+        return nxt
+
+    def fall_asleep(self, now: Optional[datetime] = None) -> None:
+        now = now or datetime.now()
+        with self._lock:
+            self.data["is_asleep"] = True
+            self.data["fell_asleep_at"] = now.isoformat(timespec="seconds")
+            self.data["drowsiness"] = max(
+                92, _clamp_int(self.data.get("drowsiness", 0), 0, 100, 92)
+            )
+            self.data["mood"] = "sleepy"
+            self.data["mood_note"] = "Ketiduran pulas nungguin kamu..."
+        self.save()
+
+    def is_asleep(self) -> bool:
+        with self._lock:
+            return bool(self.data.get("is_asleep", False))
+
+    def has_morning_greeting(self) -> bool:
+        with self._lock:
+            return bool(self.data.get("morning_greet_pending", False))
+
+    def mark_morning_greeted(self, now: Optional[datetime] = None) -> None:
+        now = now or datetime.now()
+        with self._lock:
+            self.data["morning_greet_pending"] = False
+            self.data["last_morning_greet_date"] = now.strftime("%Y-%m-%d")
+            self.data["fell_asleep_at"] = None
+            self.data["is_asleep"] = False
+            if self.data.get("wait_mode") == "pamit_tidur":
+                self.data["wait_mode"] = "ngilang"
+                self.data["wait_reason"] = ""
+        self.save()
 
     # ------------------------------------------------------------------
     # Tampilan & konteks
@@ -212,11 +408,14 @@ class ShinaState:
 
     def get_badge(self) -> str:
         with self._lock:
+            if self.data.get("is_asleep"):
+                return "😴 Terlelap"
             mood = self.data.get("mood", "playful")
         return MOOD_BADGES.get(mood, mood)
 
     def get_realtime_context(self) -> str:
         now = datetime.now()
+        self.sync_sleep_cycle(now=now, save_if_changed=False)
         besok = now + timedelta(days=1)
         b_str = (
             f"{HARI_ID[besok.weekday()]}, {besok.day} "
@@ -256,6 +455,7 @@ class ShinaState:
             energy = self.data.get("energy", 80)
             closeness = self.data.get("closeness", 40)
             jealousy = int(self.data.get("jealousy", 0))
+            drowsiness = _clamp_int(self.data.get("drowsiness", 0), 0, 100, 0)
             cd_stage = int(self.data.get("cooldown_stage", 0))
             w_mode = str(self.data.get("wait_mode", "ngilang"))
             w_reason = str(self.data.get("wait_reason", "")).strip()
@@ -294,6 +494,8 @@ class ShinaState:
             f"- Energi: {energy}/100 | Kedekatan: {closeness}/100 | "
             f"Cemburu/Curiga: {jealousy}/100",
         ]
+        if drowsiness >= 25:
+            lines.append(f"- Kantuk fisikmu saat ini: {drowsiness}%")
         if w_mode == "pamit_sibuk":
             info_s = f" ({w_reason})" if w_reason else ""
             lines.append(

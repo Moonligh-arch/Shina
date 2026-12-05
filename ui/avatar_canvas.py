@@ -27,9 +27,10 @@ class AvatarCanvas(QWidget):
         super().__init__(parent)
         self.setMinimumWidth(300)
         self._mood = "playful"
-        self._badge = "😜 Playful"
+        self._badge = "🌸 Ceria Polos"
         self._clock = ""
         self._talking = False
+        self._asleep = False
         self._phase = 0.4
         self._talk_p = 0.0
         self._blink = 0
@@ -39,11 +40,12 @@ class AvatarCanvas(QWidget):
         self._timer.start(100)
 
     def set_status(
-        self, mood: str, badge: str, clock: str
+        self, mood: str, badge: str, clock: str, asleep: bool = False
     ) -> None:
         self._mood = mood if mood in AURA else "playful"
         self._badge = badge
         self._clock = clock
+        self._asleep = bool(asleep)
         self.update()
 
     def set_talking(self, _active: bool) -> None:
@@ -61,6 +63,11 @@ class AvatarCanvas(QWidget):
     def _tick(self) -> None:
         win = self.window()
         if win and win.isMinimized():
+            return
+        if self._asleep:
+            self._phase += 0.05
+            self._blink = 0
+            self.update()
             return
         if self._talking:
             self._phase += 0.09
@@ -365,25 +372,26 @@ class AvatarCanvas(QWidget):
                 and s == 1
                 and not self._talking
             )
-            closed = self._blink > 0 or wink
+            closed = self._asleep or self._blink > 0 or wink
 
             if closed:
                 p.setPen(lash_pen)
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 arc = QPainterPath()
-                if wink or self._mood in {
-                    "warm", "playful", "flustered"
-                }:
+                if not self._asleep and (
+                    wink or self._mood in {"warm", "playful", "flustered"}
+                ):
                     arc.moveTo(ex - 12, ey + 3)
                     arc.quadTo(ex, ey - 7, ex + 12, ey + 2)
                 else:
                     arc.moveTo(ex - 11, ey + 2)
                     arc.quadTo(ex, ey + 6, ex + 11, ey + 2)
                 p.drawPath(arc)
-                p.drawLine(
-                    QPointF(ex + s * 10, ey + 1),
-                    QPointF(ex + s * 15, ey - 3),
-                )
+                if not self._asleep:
+                    p.drawLine(
+                        QPointF(ex + s * 10, ey + 1),
+                        QPointF(ex + s * 15, ey - 3),
+                    )
                 continue
 
             if self._mood == "warm":
@@ -496,6 +504,12 @@ class AvatarCanvas(QWidget):
         my = 32.0
         ink = QPen(QColor("#261924"), 2.0)
         ink.setCapStyle(Qt.PenCapStyle.RoundCap)
+
+        if self._asleep:
+            p.setPen(ink)
+            p.setBrush(QColor("#e88298"))
+            p.drawEllipse(QPointF(0, my + 1), 2.8, 3.2)
+            return
 
         if self._talking:
             oh = 3.2 + abs(math.sin(self._talk_p)) * 6.0
@@ -724,6 +738,13 @@ class AvatarCanvas(QWidget):
             p.drawText(QPointF(58, -30 - math.cos(self._phase) * 2.5), "♡")
             p.setFont(QFont("Sans Serif", 9, QFont.Weight.Bold))
             p.drawText(QPointF(-92, hy + 18), "♥")
+        elif self._asleep:
+            hy = -30 + math.sin(self._phase) * 2.5
+            p.setPen(QColor("#d8cfff"))
+            p.setFont(QFont("Sans Serif", 11, QFont.Weight.Bold))
+            p.drawText(QPointF(58, hy), "Zzz")
+            p.setFont(QFont("Sans Serif", 8.5, QFont.Weight.Bold))
+            p.drawText(QPointF(-86, -18 - math.cos(self._phase) * 2.0), "zZz")
         elif self._mood == "sleepy":
             p.setPen(QColor("#d8cfff"))
             p.setFont(QFont("Sans Serif", 10, QFont.Weight.Bold))
@@ -743,31 +764,39 @@ class AvatarCanvas(QWidget):
     def _draw_caption(
         self, p: QPainter, w: float, h: float, ac: QColor
     ) -> None:
-        card = QRectF(18, h - 104, w - 36, 84)
+        card = QRectF(14, h - 106, w - 28, 88)
         p.setPen(QPen(QColor("#2c253d"), 1.2))
         p.setBrush(QColor("#171422"))
         p.drawRoundedRect(card, 14, 14)
 
+        f_name = QFont("Sans Serif")
+        f_name.setPointSizeF(11.0)
+        f_name.setBold(True)
         p.setPen(QColor("#f6f2fa"))
-        p.setFont(QFont("Sans Serif", 12, QFont.Weight.Bold))
+        p.setFont(f_name)
         p.drawText(
-            QRectF(32, h - 94, w - 64, 24),
-            Qt.AlignmentFlag.AlignLeft,
+            QRectF(26, h - 96, w - 52, 22),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
             "Yumina Shina",
         )
 
+        f_badge = QFont("Sans Serif")
+        f_badge.setPointSizeF(9.5)
+        f_badge.setWeight(QFont.Weight.DemiBold)
         p.setPen(ac)
-        p.setFont(QFont("Sans Serif", 10, QFont.Weight.DemiBold))
+        p.setFont(f_badge)
         p.drawText(
-            QRectF(32, h - 93, w - 64, 22),
-            Qt.AlignmentFlag.AlignRight,
+            QRectF(26, h - 96, w - 52, 22),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             self._badge,
         )
 
+        f_clk = QFont("Sans Serif")
+        f_clk.setPointSizeF(9.0)
         p.setPen(QColor("#a39bb8"))
-        p.setFont(QFont("Sans Serif", 9))
+        p.setFont(f_clk)
         p.drawText(
-            QRectF(32, h - 64, w - 64, 36),
+            QRectF(26, h - 68, w - 52, 38),
             Qt.AlignmentFlag.AlignLeft | Qt.TextFlag.TextWordWrap,
             self._clock,
         )

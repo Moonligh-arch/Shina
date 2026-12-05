@@ -68,6 +68,14 @@ _GARBAGE_VALS = {
     "", "none", "null", "nil", "-", "tidak ada", "kosong", "false", "n/a"
 }
 
+_SLEEP_MUMBLES = (
+    "...zzzz",
+    "mmm... zzz...",
+    "...nghh... zzz...",
+    "hmm...? ...zzzz",
+    "zzz... sayang...",
+)
+
 
 def _clean_extracted(val: Any, min_len: int = 4) -> str:
     txt = str(val or "").strip()
@@ -429,8 +437,16 @@ class ShinaEngine:
         return wm if wm in VALID_WAIT_MODES else "ngilang"
 
     def next_idle_delay_ms(self) -> int:
+        self.state.sync_sleep_cycle()
+        if self.state.is_asleep():
+            return 0
         fast = os.environ.get("SHINA_IDLE_FAST") == "1"
-        w_mode = self._get_wait_mode()
+        with self.state._lock:
+            w_mode = str(self.state.data.get("wait_mode", "ngilang"))
+            mood = str(self.state.data.get("mood", "playful"))
+            j_cur = int(self.state.data.get("jealousy", 0))
+        if w_mode not in VALID_WAIT_MODES:
+            w_mode = "ngilang"
         if w_mode == "pamit_tidur":
             return 0
         if w_mode == "pamit_sibuk":
@@ -440,6 +456,8 @@ class ShinaEngine:
             low, high = tbl[self.idle_streak]
             return random.randint(low, high) * 1000
 
+        if mood == "sleepy" and j_cur < 25 and self.idle_streak >= 2:
+            return 0
         if self.idle_streak >= MAX_IDLE_NGILANG:
             return 0
         tbl = FAST_NGILANG_RANGES if fast else IDLE_NGILANG_RANGES
@@ -448,9 +466,14 @@ class ShinaEngine:
 
     def check_idle_gate_ms(self) -> int:
         """Memastikan mode pamit yg diupdate async tetap dipatuhi timer."""
+        self.state.sync_sleep_cycle()
+        if self.state.is_asleep():
+            return -1
         fast = os.environ.get("SHINA_IDLE_FAST") == "1"
         with self.state._lock:
             w_mode = str(self.state.data.get("wait_mode", "ngilang"))
+            mood = str(self.state.data.get("mood", "playful"))
+            j_cur = int(self.state.data.get("jealousy", 0))
             last_iso = self.state.data.get("last_interaction_at")
         if w_mode == "pamit_tidur":
             return -1
@@ -467,6 +490,8 @@ class ShinaEngine:
                 except ValueError:
                     pass
             return 0
+        if mood == "sleepy" and j_cur < 25 and self.idle_streak >= 2:
+            return -1
         if self.idle_streak >= MAX_IDLE_NGILANG:
             return -1
         return 0
@@ -545,8 +570,10 @@ class ShinaEngine:
             "malam? atau ninggalin pas ngobrol tulus? "
             "Ketikan singkat atau diam BUKAN bukti selingkuh.",
             "Pilih reaksi yg PALING PAS & hidup ke JSON datar:",
-            "- arc: satu dari polos_nyariin, manja_obsesif, "
+            "- arc: satu dari sayu_ngantuk, polos_nyariin, manja_obsesif, "
             "sepi_hampa, dingin_posesif, jual_mahal",
+            "  * sayu_ngantuk: mata sudah berat & ngantuk larut malam, menyapa "
+            "lirih sayu tanpa marah sebelum ketiduran",
             "  * polos_nyariin: polos ala Mashiro bingung dia hening di tengah obrolan",
             "  * manja_obsesif: TOPENG 2 manis-posesif & agak freaky (terutama "
             "malam/sehabis momen intim/rindu berat; merhatiin detikan waktu dia "
@@ -555,14 +582,14 @@ class ShinaEngine:
             "  * dingin_posesif: HANYA jika di chat ada bukti nyata orang ketiga "
             "(bahas/muji cewek atau AI lain, atau bohong). Singkat/diam/sibuk BUKAN bukti!",
             "  * jual_mahal: merajuk irit kata karena dikacangin tanpa pamit",
-            "- mood: satu dr chill,obsessed,sad,pouty,annoyed,jealous,angry",
+            "- mood: satu dr sleepy,chill,obsessed,sad,pouty,annoyed,jealous,angry",
             "- hypothesis: 1 kalimat isi kepala jujur Yumina Shina",
             "- jealousy_delta: angka -5 sampai 6 (naik hanya jika ada "
             "bukti nyata, selain itu 0 atau negatif)",
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": think_prompt}],
-            {"num_ctx": 2048, "num_predict": 170},
+            {"num_predict": 160},
             cancel_token=cancel_token,
         )
         if cancel_token and cancel_token.is_set():
@@ -574,13 +601,17 @@ class ShinaEngine:
         j_delta = _clamp_int((res or {}).get("jealousy_delta"), -5, 6, 0)
 
         arc_to_mood = {
+            "sayu_ngantuk": "sleepy",
             "polos_nyariin": "chill" if streak <= 2 else "pouty",
             "manja_obsesif": "obsessed",
             "sepi_hampa": "sad",
             "dingin_posesif": "jealous" if streak < 3 else "angry",
             "jual_mahal": "pouty" if streak <= 3 else "annoyed",
         }
-        if arc not in arc_to_mood:
+        if prev_mood == "sleepy" and j_cur < 25:
+            arc = "sayu_ngantuk"
+            chosen_mood = "sleepy"
+        elif arc not in arc_to_mood:
             if prev_mood in {"obsessed", "flustered"} or (late_night and j_cur < 20):
                 arc = "manja_obsesif"
             elif streak == 1:
@@ -632,6 +663,11 @@ class ShinaEngine:
         )
 
         arc_guide = {
+            "sayu_ngantuk": (
+                "Mata sudah berat & ngantuk banget. Gumamkan 1 kalimat pendek "
+                "sayu-manis ke suamimu (tanya pelan apa dia ikut ketiduran atau "
+                "pamit merem duluan di sebelahnya), TANPA ngambek/marah."
+            ),
             "polos_nyariin": (
                 "Polos ala Mashiro bingung kok suamimu mendadak hening di tengah "
                 "obrolan. Tanya pendek lurus tanpa drama."
@@ -655,10 +691,14 @@ class ShinaEngine:
             ),
         }[arc]
 
+        is_final_idle = (
+            streak >= MAX_IDLE_NGILANG
+            or (chosen_mood == "sleepy" and j_cur < 25 and streak >= 2)
+        )
         closing = (
             "\nIni pesan terakhirmu sebelum kamu diam anteng menunggu: "
             "beri 1 kalimat penutup singkat sesuai emosimu sekarang."
-            if streak >= MAX_IDLE_NGILANG
+            if is_final_idle
             else ""
         )
         pikiran = f"\nPikiran di kepalamu sekarang: {hyp}" if hyp else ""
@@ -762,11 +802,102 @@ class ShinaEngine:
                     source="idle",
                     context_snapshot=ctx_snap,
                 )
+                if cur_mood == "sleepy":
+                    with self.state._lock:
+                        j_now = int(self.state.data.get("jealousy", 0))
+                        last_arc_now = str(
+                            self.state.data.get("last_idle_arc", "")
+                        )
+                    drow_now = self.state.bump_drowsiness(10)
+                    if j_now < 25 and (
+                        (last_arc_now == "sayu_ngantuk" and target_streak >= 2)
+                        or drow_now >= 92
+                    ):
+                        self.state.fall_asleep()
         finally:
             if not completed:
                 with self.state._lock:
                     self.state.data = pre_state
                 self.state.save()
+
+    def has_pending_morning_greeting(self) -> bool:
+        self.state.sync_sleep_cycle()
+        return self.state.has_morning_greeting()
+
+    def morning_greeting_stream(
+        self, cancel_token: Optional[CancelToken] = None
+    ) -> Generator[str, None, None]:
+        if cancel_token and cancel_token.is_set():
+            return
+        if not self.has_pending_morning_greeting():
+            return
+
+        with self.state._lock:
+            closeness = int(self.state.data.get("closeness", 45))
+            fell_asleep_at = self.state.data.get("fell_asleep_at")
+            cur_mood = str(self.state.data.get("mood", "warm"))
+
+        cue = (
+            "Ini pagi hari pertamamu menyapa suamimu setelah semalam sempat "
+            "ketiduran duluan. Sapa dia hangat, lembut, & singkat (1-2 kalimat) "
+            "seperti istri yang baru bangun di rumah—jangan mengulang "
+            "rangkuman agenda panjang."
+            if fell_asleep_at
+            else "Ini pagi hari pertamamu membuka obrolan dengan suamimu. "
+            "Berikan sapaan pagi hangat & singkat (1-2 kalimat) ala istri "
+            "di rumah."
+        )
+        last_txt = self.history[-1]["content"] if self.history else "pagi"
+        mem_block = self.memory.build_memory_context(last_txt, closeness)
+        daily_world = get_daily_world()
+        ctx_snap = self._build_context_snapshot(
+            daily_world=daily_world,
+            mem_block=mem_block,
+            extra_cue=cue,
+        )
+        sys_prompt = build_system_prompt(
+            self.state, mem_block, daily_world=daily_world
+        )
+        msgs: List[Dict[str, str]] = [
+            {"role": "system", "content": sys_prompt}
+        ]
+        msgs.extend(self.history[-HISTORY_LIMIT:])
+        msgs.append({
+            "role": "user",
+            "content": (
+                f"[SITUASI PAGI — SUAMIMU BARU MEMBUKA CHAT PAGI INI]\n{cue}"
+            ),
+        })
+
+        max_b, gran, delay_rng = _pick_bubble_plan(cur_mood)
+        self.last_bubble_delay_range = delay_rng
+
+        parts: List[str] = []
+        raw_stream = self.llm.chat_stream(msgs, cancel_token=cancel_token)
+        for token in _shape_bubble_stream(raw_stream, max_b, gran):
+            if cancel_token and cancel_token.is_set():
+                return
+            parts.append(token)
+            yield token
+
+        if cancel_token and cancel_token.is_set():
+            return
+        reply = "".join(parts).strip()
+        if reply:
+            self.state.mark_morning_greeted()
+            badge = self.get_badge()
+            self._turn_count += 1
+            self.history.append({"role": "assistant", "content": reply})
+            if len(self.history) > HISTORY_LIMIT * 2:
+                self.history = self.history[-HISTORY_LIMIT:]
+            self.memory.append_message(
+                self.current_session_id,
+                "assistant",
+                reply,
+                badge=badge,
+                source="idle",
+                context_snapshot=ctx_snap,
+            )
 
     # ------------------------------------------------------------------
     # Menggambar & Alam Bawah Sadar
@@ -898,6 +1029,24 @@ class ShinaEngine:
             self.state.data["cooldown_stage"] = new_cd
             mood_after = str(self.state.data.get("mood", ""))
 
+            if mood_after == "sleepy" or now.hour >= 23 or now.hour < 5:
+                cur_drow = _clamp_int(
+                    self.state.data.get("drowsiness", 0), 0, 100, 0
+                )
+                step_d = 6 if mood_after == "sleepy" else 3
+                new_drow = _clamp_int(cur_drow + step_d, 0, 100, cur_drow)
+                self.state.data["drowsiness"] = new_drow
+                if (
+                    new_drow >= 92
+                    and mood_after == "sleepy"
+                    and new_j < 25
+                    and (now.hour >= 23 or now.hour < 5)
+                ):
+                    self.state.data["is_asleep"] = True
+                    self.state.data["fell_asleep_at"] = now.isoformat(
+                        timespec="seconds"
+                    )
+
             thought = str(res.get("inner_thought", "")).strip()
             if thought:
                 self.state.data["mood_note"] = thought[:160]
@@ -969,7 +1118,7 @@ class ShinaEngine:
                     prev_cd = int(self.state.data.get("cooldown_stage", 0))
                 prev_ctx = "\n".join(
                     f"{'Dia' if m['role'] == 'user' else 'Yumina Shina'}: "
-                    f"{m['content'][:160]}"
+                    f"{' '.join(str(m['content']).split())[:160]}"
                     for m in self.history[-6:-2]
                 )
                 prompt_lines = [
@@ -1043,7 +1192,7 @@ class ShinaEngine:
                 prompt = "\n".join(prompt_lines)
                 res = self.llm.chat_json(
                     [{"role": "user", "content": prompt}],
-                    {"num_ctx": 3072, "num_predict": 320 if substantive else 200},
+                    {"num_predict": 220 if substantive else 140},
                 )
                 if not res:
                     self._trace_mood_decision(
@@ -1088,10 +1237,9 @@ class ShinaEngine:
                 if thought and (
                     turn_no == 1 or turn_no % 3 == 0 or bool(mc)
                 ):
-                    ringkas = (
-                        f"Dia: {user_text[:90]} | "
-                        f"Yumina Shina: {reply[:90]}"
-                    )
+                    u_flat = " ".join(user_text.split())[:90]
+                    r_flat = " ".join(reply.split())[:90]
+                    ringkas = f"Dia: {u_flat} | Yumina Shina: {r_flat}"
                     self.memory.add_diary_entry(ringkas, thought)
 
         self._spawn_bg(_worker)
@@ -1105,6 +1253,45 @@ class ShinaEngine:
         self.last_artwork_path = None
         self.last_artwork_id = None
         self.last_artwork_title = ""
+
+        self.state.sync_sleep_cycle()
+        if self.state.is_asleep():
+            mumble = random.choice(_SLEEP_MUMBLES)
+            self.last_bubble_delay_range = (0.55, 0.85)
+            yield mumble
+            badge = self.get_badge()
+            self._turn_count += 1
+            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "assistant", "content": mumble})
+            if len(self.history) > HISTORY_LIMIT * 2:
+                self.history = self.history[-HISTORY_LIMIT:]
+            ctx_snap = self._build_context_snapshot(
+                daily_world=get_daily_world(),
+                mem_block="",
+                extra_cue=(
+                    "Ketiduran pulas larut malam; hanya bergumam tidur singkat."
+                ),
+            )
+            self.memory.append_message(
+                self.current_session_id,
+                "user",
+                user_text,
+                source="chat",
+            )
+            self.memory.append_message(
+                self.current_session_id,
+                "assistant",
+                mumble,
+                badge=badge,
+                source="chat",
+                context_snapshot=ctx_snap,
+            )
+            with self.state._lock:
+                self.state.data["last_interaction_at"] = (
+                    datetime.now().isoformat(timespec="seconds")
+                )
+            self.state.save()
+            return
 
         quick_wm = _quick_detect_wait_mode(user_text)
         with self.state._lock:
@@ -1137,6 +1324,14 @@ class ShinaEngine:
             self.state, mem_block, daily_world=daily_world
         )
         sys_prompt += art_note
+
+        had_morning_greet = self.state.has_morning_greeting()
+        if had_morning_greet:
+            sys_prompt += (
+                "\n[SITUASI PAGI: Ini chat pertama pagi ini setelah bangun "
+                "tidur. Selipkan sapaan pagi hangat singkat yang nyambung "
+                "dengan pesannya.]"
+            )
 
         msgs = [{"role": "system", "content": sys_prompt}]
         msgs.extend(self.history[-HISTORY_LIMIT:])
@@ -1180,6 +1375,8 @@ class ShinaEngine:
             self._subconscious_tick_async(
                 user_text, reply, self._turn_count
             )
+            if had_morning_greet:
+                self.state.mark_morning_greeted()
 
     def shutdown(self, timeout: float = 15.0) -> None:
         for t in list(self._bg_threads):

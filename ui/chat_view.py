@@ -41,7 +41,7 @@ class ChatView(QScrollArea):
         self._host.setStyleSheet("background: #0f111a;")
         self._vbox = QVBoxLayout(self._host)
         self._vbox.setContentsMargins(18, 18, 18, 18)
-        self._vbox.setSpacing(12)
+        self._vbox.setSpacing(5)
         self._vbox.addStretch(1)
         self.setWidget(self._host)
 
@@ -60,6 +60,7 @@ class ChatView(QScrollArea):
 
     def add_user_bubble(self, text: str) -> None:
         row = QHBoxLayout()
+        row.setContentsMargins(0, 8, 0, 0)
         row.addStretch(1)
 
         card = QFrame()
@@ -75,6 +76,7 @@ class ChatView(QScrollArea):
         lay.setContentsMargins(14, 10, 14, 10)
 
         lbl = QLabel(text)
+        lbl.setTextFormat(Qt.TextFormat.PlainText)
         lbl.setWordWrap(True)
         lbl.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -110,6 +112,7 @@ class ChatView(QScrollArea):
         lay.setSpacing(6)
 
         if not continuation:
+            row.setContentsMargins(0, 8, 0, 0)
             self._turn_rows = [row]
             hdr = QLabel(f"Yumina Shina  •  {badge}")
             hdr.setStyleSheet(
@@ -118,9 +121,11 @@ class ChatView(QScrollArea):
             )
             lay.addWidget(hdr)
         else:
+            row.setContentsMargins(0, 0, 0, 0)
             self._turn_rows.append(row)
 
         body = QLabel("...")
+        body.setTextFormat(Qt.TextFormat.PlainText)
         body.setWordWrap(True)
         body.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse

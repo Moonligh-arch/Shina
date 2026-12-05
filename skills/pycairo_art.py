@@ -248,7 +248,7 @@ class PycairoArtSkill:
         ])
         res = self.llm.chat_json(
             [{"role": "user", "content": prompt}],
-            {"num_ctx": 2048, "num_predict": 180},
+            {"num_predict": 160},
         ) 
         if not res:
             return "none", ""
@@ -290,7 +290,7 @@ class PycairoArtSkill:
             "3. Tanpa penjelasan di luar kode." + fix,
         ])
         opts = {
-            "num_ctx": 2048,
+            "num_ctx": 4096,
             "temperature": 0.2,
             "num_predict": 1024,
             "stop": ["\nUser:", "\nDia:"],

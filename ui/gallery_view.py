@@ -70,7 +70,7 @@ class ArtworkPreviewDialog(QDialog):
         lay.addWidget(title)
 
         mood_lbl = MOOD_BADGES.get(
-            str(item.get("mood", "playful")), "😜 Playful"
+            str(item.get("mood", "playful")), "🌸 Ceria Polos"
         )
         meta = QLabel(
             f"Suasana saat menggambar: {mood_lbl}   •   "
@@ -242,7 +242,7 @@ class GalleryView(QScrollArea):
         art_id = int(item["id"])
         svg_path = Path(item["file_path"])
         mood_txt = MOOD_BADGES.get(
-            str(item.get("mood", "playful")), "😜 Playful"
+            str(item.get("mood", "playful")), "🌸 Ceria Polos"
         )
 
         card = QFrame()

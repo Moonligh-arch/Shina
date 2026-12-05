@@ -52,6 +52,7 @@ Dokumen ini mencatat posisi fitur yang sudah berjalan saat ini serta daftar hal 
 - [ ] **Pelupaan Bertahap (*Importance Decay*):** Momen kecil memudar perlahan, sedangkan fakta penting dan topik yang sering dibahas semakin kuat.
 - [ ] **Pengayaan Dunia Harian & Riset Web:** Memperluas variasi agenda harian istri-pelukis (>7 hari), menyesuaikan pencarian web dengan minat seni/keseharian Yumina Shina tanpa mengirim detail pribadi, serta menyimpan ringkasan halaman terpilih beserta sumbernya.
 - [ ] **Perbaikan Refleksi Penutup & Utilitas Memori CLI:** Memastikan refleksi tersimpan bersih saat aplikasi ditutup + perintah `manage.py memory:list` dan `memory:forget <id>`.
+- [x] **Siklus Kantuk Realistis, Ketiduran (`...zzzz`), & Sapaan Pagi:** Menambahkan persentase kantuk bertahap sehingga di ambang tinggi Yumina Shina bisa ketiduran sendiri (berhenti mengirim chat *idle* dan hanya membalas gumaman tidur singkat seperti `...zzzz` bila diajak bicara larut malam), lalu menyapa hangat keesokan paginya.
 
 ### Wave 3 — Mata Vision & Seni Pycairo Pintar
 *Target: `llm.py`, `engine.py`, `skills/pycairo_art.py`, `ui/chat_view.py`, `ui/main_window.py`*

@@ -11,6 +11,7 @@ DEFAULT_MODEL = "qwen3.5:4b"
 
 CHAT_OPTIONS = {
     "num_ctx": 4096,
+    "num_predict": 220,
     "temperature": 0.65,
     "top_p": 0.85,
     "top_k": 30,
@@ -22,8 +23,9 @@ CHAT_OPTIONS = {
 }
 
 JSON_OPTIONS = {
-    "num_ctx": 2048,
+    "num_ctx": 4096,
     "temperature": 0.2,
-    "num_predict": 380,
+    "num_predict": 220,
+    "repeat_penalty": 1.05,
 }
 

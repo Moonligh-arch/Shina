@@ -4,13 +4,14 @@ from datetime import datetime
 from typing import Iterable, Optional, Set
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMenu,
+    QPlainTextEdit,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -48,6 +49,7 @@ class StreamWorker(QObject):
         engine: ShinaEngine,
         text: str = "",
         idle_mode: bool = False,
+        morning_mode: bool = False,
         bubble_delay_range: Optional[tuple[float, float]] = None,
         max_bubbles: int = 10,
     ) -> None:
@@ -55,6 +57,7 @@ class StreamWorker(QObject):
         self._engine = engine
         self._text = text
         self._idle_mode = idle_mode
+        self._morning_mode = morning_mode
         self._bubble_delay_range = bubble_delay_range
         self._max_bubbles = max(1, int(max_bubbles))
         self._cancel_token = CancelToken()
@@ -66,7 +69,7 @@ class StreamWorker(QObject):
 
     @property
     def is_idle(self) -> bool:
-        return self._idle_mode
+        return self._idle_mode or self._morning_mode
 
     def start(self) -> None:
         _ACTIVE_WORKERS.add(self)
@@ -166,6 +169,18 @@ class StreamWorker(QObject):
 
     def _run(self) -> None:
         try:
+            if self._morning_mode:
+                stream = self._engine.morning_greeting_stream(
+                    cancel_token=self._cancel_token
+                )
+                try:
+                    ok = self._pump_stream_bubbles(stream, is_idle=True)
+                finally:
+                    stream.close()
+                if ok and not self._cancel_token.is_set():
+                    self.finished_turn.emit(0, "", "")
+                return
+
             if self._idle_mode:
                 stream = self._engine.idle_followup_stream(
                     cancel_token=self._cancel_token
@@ -202,6 +217,72 @@ class StreamWorker(QObject):
             _ACTIVE_WORKERS.discard(self)
 
 
+class ChatInputBox(QPlainTextEdit):
+    """Kotak ketik multi-baris: Enter kirim pesan, Shift+Enter baris baru."""
+
+    textEdited = Signal(str)
+    returnPressed = Signal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._programmatic = False
+        self.setTabChangesFocus(True)
+        self.document().setDocumentMargin(2)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        self.setFixedHeight(44)
+        self.textChanged.connect(self._on_text_changed)
+
+    def text(self) -> str:
+        return self.toPlainText()
+
+    def clear(self) -> None:
+        self._programmatic = True
+        try:
+            super().clear()
+        finally:
+            self._programmatic = False
+        self._sync_height()
+
+    def _on_text_changed(self) -> None:
+        self._sync_height()
+        if not self._programmatic:
+            self.textEdited.emit(self.toPlainText())
+
+    def _sync_height(self) -> None:
+        lines = max(1, int(round(self.document().size().height())))
+        line_h = max(18, self.fontMetrics().lineSpacing())
+        vis_lines = min(5, lines)
+        target_h = 44 + (vis_lines - 1) * line_h
+        if self.height() != target_h:
+            self.setFixedHeight(target_h)
+        self.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if lines > 5
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & (
+                Qt.KeyboardModifier.ShiftModifier
+                | Qt.KeyboardModifier.AltModifier
+            ):
+                self.insertPlainText("\n")
+                return
+            self.returnPressed.emit()
+            return
+        super().keyPressEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self, engine: Optional[ShinaEngine] = None
@@ -226,6 +307,7 @@ class MainWindow(QMainWindow):
         self._idle_timer.setSingleShot(True)
         self._idle_timer.timeout.connect(self._on_idle_timeout)
         self._schedule_next_idle()
+        QTimer.singleShot(650, self._maybe_morning_greeting)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -326,22 +408,25 @@ class MainWindow(QMainWindow):
         blay.setContentsMargins(16, 12, 16, 12)
         blay.setSpacing(10)
 
-        self.inp = QLineEdit()
-        self.inp.setPlaceholderText("Ketik pesan ke Yumina Shina...")
+        self.inp = ChatInputBox()
+        self.inp.setPlaceholderText(
+            "Ketik pesan ke Yumina Shina... (Shift+Enter baris baru)"
+        )
         self.inp.setStyleSheet(
-            "QLineEdit {"
+            "QPlainTextEdit {"
             " background: #1b2032; color: #f2f5ff;"
             " border: 1px solid #2a314d; border-radius: 12px;"
-            " padding: 10px 14px; font-size: 13.5px;"
+            " padding: 7px 14px; font-size: 13.5px;"
             "}"
-            "QLineEdit:focus { border: 1px solid #ff7597; }"
-            "QLineEdit:disabled { color: #6e7691; }"
+            "QPlainTextEdit:focus { border: 1px solid #ff7597; }"
+            "QPlainTextEdit:disabled { color: #6e7691; }"
         )
         self.inp.textEdited.connect(self._on_user_typing)
         self.inp.returnPressed.connect(self._on_send)
         blay.addWidget(self.inp, 1)
 
         self.btn_send = QPushButton("Kirim")
+        self.btn_send.setFixedHeight(44)
         self.btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_send.setStyleSheet(
             "QPushButton {"
@@ -354,7 +439,7 @@ class MainWindow(QMainWindow):
             "QPushButton:disabled { background: #3a3f58; }"
         )
         self.btn_send.clicked.connect(self._on_send)
-        blay.addWidget(self.btn_send)
+        blay.addWidget(self.btn_send, 0, Qt.AlignmentFlag.AlignBottom)
 
         c_lay.addWidget(bar)
         self.stack.addWidget(chat_page)
@@ -436,6 +521,30 @@ class MainWindow(QMainWindow):
         self._set_busy(True, lock_input=False)
         self._worker = StreamWorker(
             self.engine, "", idle_mode=True
+        )
+        self._worker.idle_bubble_ready.connect(
+            self._on_idle_bubble_ready
+        )
+        self._worker.next_bubble_ready.connect(
+            self._on_next_bubble_ready
+        )
+        self._worker.chunk_ready.connect(
+            self.chat.append_shina_token
+        )
+        self._worker.finished_turn.connect(self._on_done)
+        self._worker.start()
+
+    def _maybe_morning_greeting(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        if self.stack.currentIndex() != 0 or self.inp.text().strip():
+            return
+        if not self.engine.has_pending_morning_greeting():
+            return
+        self._idle_bubble_open = False
+        self._set_busy(True, lock_input=False)
+        self._worker = StreamWorker(
+            self.engine, "", morning_mode=True
         )
         self._worker.idle_bubble_ready.connect(
             self._on_idle_bubble_ready
@@ -604,10 +713,12 @@ class MainWindow(QMainWindow):
     def _sync_avatar(self) -> None:
         with self.engine.state._lock:
             mood = str(self.engine.state.data.get("mood", "warm"))
+            asleep = bool(self.engine.state.data.get("is_asleep", False))
         self.avatar.set_status(
             mood,
             self.engine.get_badge(),
             self.engine.format_now(),
+            asleep=asleep,
         )
 
     def _set_busy(self, busy: bool, lock_input: bool = True) -> None:
@@ -619,7 +730,9 @@ class MainWindow(QMainWindow):
         if locked:
             self.inp.setPlaceholderText("Yumina Shina lagi mengetik...")
         else:
-            self.inp.setPlaceholderText("Ketik pesan ke Yumina Shina...")
+            self.inp.setPlaceholderText(
+                "Ketik pesan ke Yumina Shina... (Shift+Enter baris baru)"
+            )
             if not busy and self.stack.currentIndex() == 0:
                 self.inp.setFocus()
 
@@ -647,7 +760,8 @@ class MainWindow(QMainWindow):
                 self._preempt_idle_worker()
             else:
                 return
-        txt = self.inp.text().strip()
+        raw_txt = self.inp.text().replace("\r\n", "\n")
+        txt = "\n".join(line.rstrip() for line in raw_txt.split("\n")).strip()
         if not txt:
             return
         self._idle_timer.stop()
@@ -663,6 +777,30 @@ class MainWindow(QMainWindow):
 
         self._worker = StreamWorker(
             self.engine, txt, idle_mode=False
+        )
+        self._worker.next_bubble_ready.connect(
+            self._on_next_bubble_ready
+        )
+        self._worker.chunk_ready.connect(
+            self.chat.append_shina_token
+        )
+        self._worker.finished_turn.connect(self._on_done)
+        self._worker.start()
+
+    def _maybe_morning_greeting(self) -> None:
+        if self._worker and self._worker.isRunning():
+            return
+        if self.stack.currentIndex() != 0 or self.inp.text().strip():
+            return
+        if not self.engine.has_pending_morning_greeting():
+            return
+        self._idle_bubble_open = False
+        self._set_busy(True, lock_input=False)
+        self._worker = StreamWorker(
+            self.engine, "", morning_mode=True
+        )
+        self._worker.idle_bubble_ready.connect(
+            self._on_idle_bubble_ready
         )
         self._worker.next_bubble_ready.connect(
             self._on_next_bubble_ready

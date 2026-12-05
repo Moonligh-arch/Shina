@@ -55,11 +55,85 @@ def print_recent_tail(engine: ShinaEngine) -> None:
     print("-" * 62)
 
 
+def _stream_shina_cli(engine: ShinaEngine, stream: Iterator[str]) -> None:
+    with _lock_typing():
+        pending = ""
+        bubble_idx = 0
+        waiting_next = False
+        has_emitted = False
+        for token in stream:
+            pending += token
+            while pending:
+                if waiting_next:
+                    if not pending.strip():
+                        pending = ""
+                        break
+                    lo, hi = getattr(
+                        engine, "last_bubble_delay_range", (0.55, 0.85)
+                    )
+                    time.sleep(random.uniform(lo, hi))
+                    print("\n  ↳ ", end="", flush=True)
+                    bubble_idx += 1
+                    waiting_next = False
+                    has_emitted = False
+                    pending = pending.lstrip()
+                if bubble_idx < 9 and "\n\n" in pending:
+                    before, after = pending.split("\n\n", 1)
+                    if not has_emitted and not before.strip():
+                        pending = after.lstrip()
+                        continue
+                    out = before.rstrip()
+                    if out:
+                        print(out, end="", flush=True)
+                        has_emitted = True
+                    has_emitted = False
+                    waiting_next = True
+                    pending = after.lstrip()
+                    continue
+                if bubble_idx < 9 and pending.endswith("\n"):
+                    head = pending[:-1]
+                    if head and (has_emitted or head.strip()):
+                        print(head, end="", flush=True)
+                        has_emitted = True
+                    pending = "\n"
+                    break
+                if not has_emitted:
+                    if not pending.strip():
+                        break
+                    pending = pending.lstrip("\n")
+                print(pending, end="", flush=True)
+                if pending.strip():
+                    has_emitted = True
+                pending = ""
+        if pending.strip():
+            if waiting_next:
+                lo, hi = getattr(
+                    engine, "last_bubble_delay_range", (0.55, 0.85)
+                )
+                time.sleep(random.uniform(lo, hi))
+                print("\n  ↳ ", end="", flush=True)
+                pending = pending.strip()
+            else:
+                pending = pending.rstrip()
+            print(pending, end="", flush=True)
+        print()
+
+
 def main() -> None:
     engine = ShinaEngine()
     atexit.register(engine.shutdown)
     print_header(engine)
     print_recent_tail(engine)
+    if engine.has_pending_morning_greeting():
+        print(
+            f"\nYumina Shina ({engine.get_badge()}) > ",
+            end="",
+            flush=True,
+        )
+        try:
+            _stream_shina_cli(engine, engine.morning_greeting_stream())
+        except Exception as e:
+            print(f"\n[Sapaan pagi dilewati: {e}]")
 
     while True:
         try:
@@ -124,69 +198,9 @@ def main() -> None:
         )
         try:
             on_st = lambda s: print(s, end="", flush=True)
-            with _lock_typing():
-                pending = ""
-                bubble_idx = 0
-                waiting_next = False
-                has_emitted = False
-                for token in engine.chat_stream(
-                    user_text, on_status=on_st
-                ):
-                    pending += token
-                    while pending:
-                        if waiting_next:
-                            if not pending.strip():
-                                pending = ""
-                                break
-                            lo, hi = getattr(
-                                engine, "last_bubble_delay_range", (0.55, 0.85)
-                            )
-                            time.sleep(random.uniform(lo, hi))
-                            print("\n  ↳ ", end="", flush=True)
-                            bubble_idx += 1
-                            waiting_next = False
-                            has_emitted = False
-                            pending = pending.lstrip()
-                        if bubble_idx < 9 and "\n\n" in pending:
-                            before, after = pending.split("\n\n", 1)
-                            if not has_emitted and not before.strip():
-                                pending = after.lstrip()
-                                continue
-                            out = before.rstrip()
-                            if out:
-                                print(out, end="", flush=True)
-                                has_emitted = True
-                            has_emitted = False
-                            waiting_next = True
-                            pending = after.lstrip()
-                            continue
-                        if bubble_idx < 9 and pending.endswith("\n"):
-                            head = pending[:-1]
-                            if head and (has_emitted or head.strip()):
-                                print(head, end="", flush=True)
-                                has_emitted = True
-                            pending = "\n"
-                            break
-                        if not has_emitted:
-                            if not pending.strip():
-                                break
-                            pending = pending.lstrip("\n")
-                        print(pending, end="", flush=True)
-                        if pending.strip():
-                            has_emitted = True
-                        pending = ""
-                if pending.strip():
-                    if waiting_next:
-                        lo, hi = getattr(
-                            engine, "last_bubble_delay_range", (0.55, 0.85)
-                        )
-                        time.sleep(random.uniform(lo, hi))
-                        print("\n  ↳ ", end="", flush=True)
-                        pending = pending.strip()
-                    else:
-                        pending = pending.rstrip()
-                    print(pending, end="", flush=True)
-                print()
+            _stream_shina_cli(
+                engine, engine.chat_stream(user_text, on_status=on_st)
+            )
             if engine.last_artwork_path:
                 print(
                     f"[🎨 Tersimpan di Koleksi Karya: "
