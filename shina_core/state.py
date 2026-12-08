@@ -71,11 +71,13 @@ class ShinaState:
             "last_idle_arc": "",
             "last_interaction_at": None,
             "deferred_promises": [],
+            "open_threads": [],
             "drowsiness": 0,
             "is_asleep": False,
             "fell_asleep_at": None,
             "morning_greet_pending": False,
             "last_morning_greet_date": "",
+            "last_surprise_art_at": None,
         }
 
     def _load(self) -> Dict[str, Any]:
@@ -104,6 +106,26 @@ class ShinaState:
         base["last_morning_greet_date"] = str(
             base.get("last_morning_greet_date", "") or ""
         )
+        today = datetime.now().strftime("%Y-%m-%d")
+        raw_threads = base.get("open_threads", [])
+        clean_threads = []
+        if isinstance(raw_threads, list):
+            for item in raw_threads:
+                if not isinstance(item, dict):
+                    continue
+                topic = str(item.get("topic", "")).strip()[:60]
+                detail = str(item.get("detail", "")).strip()[:160]
+                due_d = str(item.get("due_date", "")).strip()
+                exp_d = str(item.get("expires_date", "")).strip()
+                if topic and detail and due_d and exp_d >= today:
+                    clean_threads.append({
+                        "topic": topic,
+                        "detail": detail,
+                        "due_date": due_d,
+                        "expires_date": exp_d,
+                        "created_at": str(item.get("created_at", "")),
+                    })
+        base["open_threads"] = clean_threads[:5]
         return base
 
     def save(self) -> None:
@@ -461,6 +483,7 @@ class ShinaState:
             w_reason = str(self.data.get("wait_reason", "")).strip()
             last_iso = self.data.get("last_interaction_at")
             promises = list(self.data.get("deferred_promises", []))
+            threads = list(self.data.get("open_threads", []))
 
         if not last_iso:
             jeda = "Ini obrolan perdana kalian."
@@ -540,6 +563,18 @@ class ShinaState:
                 "- CATATAN POSESIF TIPIS: Ada rasa ganjal soal orang lain. "
                 "Ingatkan halus bahwa dia milikmu, tanpa menuduh tanpa bukti."
             )
+        due_threads = [
+            f"{t.get('topic', '')}: {t.get('detail', '')}"
+            for t in threads
+            if str(t.get("due_date", "")) <= today <= str(t.get("expires_date", ""))
+            and str(t.get("detail", "")).strip().lower() not in _INVALID_VALS
+        ]
+        if due_threads and mood not in {"angry", "jealous"}:
+            lines.append(
+                "- CERITA/URUSAN KEMARIN YG MASIH MENGGANTUNG "
+                "(boleh tanyakan kelanjutannya secara alami jika suasananya pas): "
+                + "; ".join(due_threads[:2])
+            )
         if due:
             lines.append(
                 "- HUTANG JANJIMU YG JATUH TEMPO HARI INI "
@@ -566,6 +601,124 @@ class ShinaState:
                 x for x in self.data.get("deferred_promises", [])
                 if x.get("due_date", "") > today
             ]
+        self.save()
+
+    def list_open_threads(self, now: Optional[datetime] = None) -> List[Dict[str, str]]:
+        today = (now or datetime.now()).strftime("%Y-%m-%d")
+        changed = False
+        with self._lock:
+            raw = list(self.data.get("open_threads", []))
+            kept = [
+                dict(t) for t in raw
+                if str(t.get("expires_date", "")) >= today
+                and str(t.get("detail", "")).strip()
+            ]
+            if len(kept) != len(raw):
+                self.data["open_threads"] = kept
+                changed = True
+        if changed:
+            self.save()
+        return kept
+
+    def get_due_open_threads(self, now: Optional[datetime] = None) -> List[Dict[str, str]]:
+        today = (now or datetime.now()).strftime("%Y-%m-%d")
+        return [
+            t for t in self.list_open_threads(now=now)
+            if str(t.get("due_date", "")) <= today <= str(t.get("expires_date", ""))
+        ]
+
+    def upsert_open_thread(
+        self,
+        topic: str,
+        detail: str,
+        due_days: int = 1,
+        ttl_days: int = 4,
+        now: Optional[datetime] = None,
+    ) -> None:
+        t_clean = " ".join(topic.strip().split())[:60]
+        d_clean = " ".join(detail.strip().split())[:160]
+        if (
+            not t_clean
+            or len(d_clean) < 8
+            or t_clean.lower() in _INVALID_VALS
+            or d_clean.lower() in _INVALID_VALS
+        ):
+            return
+        cur_now = now or datetime.now()
+        today = cur_now.strftime("%Y-%m-%d")
+        due_d = (cur_now + timedelta(days=max(0, due_days))).strftime("%Y-%m-%d")
+        exp_d = (cur_now + timedelta(days=max(1, ttl_days))).strftime("%Y-%m-%d")
+        entry = {
+            "topic": t_clean,
+            "detail": d_clean,
+            "due_date": due_d,
+            "expires_date": exp_d,
+            "created_at": cur_now.isoformat(timespec="seconds"),
+        }
+        with self._lock:
+            cur = [
+                t for t in self.data.get("open_threads", [])
+                if str(t.get("expires_date", "")) >= today
+                and str(t.get("topic", "")).lower() != t_clean.lower()
+            ]
+            cur.append(entry)
+            self.data["open_threads"] = cur[-5:]
+        self.save()
+
+    def resolve_open_thread(self, topic_hint: str) -> bool:
+        hint = topic_hint.strip().lower()
+        if not hint or hint in _INVALID_VALS:
+            return False
+        with self._lock:
+            cur = list(self.data.get("open_threads", []))
+            kept = [
+                t for t in cur
+                if hint not in str(t.get("topic", "")).lower()
+                and str(t.get("topic", "")).lower() not in hint
+            ]
+            removed = len(kept) != len(cur)
+            if removed:
+                self.data["open_threads"] = kept
+        if removed:
+            self.save()
+        return removed
+
+    def can_send_surprise_art(
+        self, now: Optional[datetime] = None, cooldown_hours: float = 20.0
+    ) -> bool:
+        cur = now or datetime.now()
+        with self._lock:
+            mood = str(self.data.get("mood", "playful"))
+            closeness = int(self.data.get("closeness", 40))
+            energy = int(self.data.get("energy", 80))
+            jealousy = int(self.data.get("jealousy", 0))
+            asleep = bool(self.data.get("is_asleep", False))
+            last_iso = self.data.get("last_surprise_art_at")
+        if (
+            asleep
+            or mood not in {"warm", "playful", "flustered", "obsessed"}
+            or closeness < 45
+            or energy < 40
+            or jealousy >= 25
+        ):
+            return False
+        if cur.hour < 5 or (cur.hour == 23 and cur.minute >= 30):
+            return False
+        if last_iso:
+            try:
+                hours_since = (
+                    cur - datetime.fromisoformat(str(last_iso))
+                ).total_seconds() / 3600.0
+                if hours_since < cooldown_hours:
+                    return False
+            except ValueError:
+                pass
+        return True
+
+    def mark_surprise_art_sent(self, now: Optional[datetime] = None) -> None:
+        cur = now or datetime.now()
+        with self._lock:
+            self.data["last_surprise_art_at"] = cur.isoformat(timespec="seconds")
         self.save()
 
     def flush_background(self, timeout: float = 20.0) -> None:

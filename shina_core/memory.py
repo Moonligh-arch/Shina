@@ -1,6 +1,7 @@
 """Memori 3-lapis Shina + Sesi Obrolan (Maks 5) + Koleksi Karya."""
 
 import json
+import math
 import re
 import sqlite3
 import threading
@@ -28,7 +29,9 @@ CREATE TABLE IF NOT EXISTS episodic_memories (
     topic TEXT NOT NULL,
     content TEXT NOT NULL,
     importance INTEGER NOT NULL DEFAULT 5,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    recall_count INTEGER NOT NULL DEFAULT 0,
+    last_recalled_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS episodic_fts USING fts5(
@@ -188,6 +191,20 @@ class ShinaMemory:
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock, self._connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(episodic_memories)").fetchall()
+            }
+            if "recall_count" not in cols:
+                conn.execute(
+                    "ALTER TABLE episodic_memories "
+                    "ADD COLUMN recall_count INTEGER NOT NULL DEFAULT 0"
+                )
+            if "last_recalled_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE episodic_memories "
+                    "ADD COLUMN last_recalled_at TEXT NOT NULL DEFAULT ''"
+                )
             arch_cnt = conn.execute(
                 "SELECT COUNT(*) FROM conversation_archive"
             ).fetchone()[0]
@@ -585,15 +602,24 @@ class ShinaMemory:
         now = datetime.now().isoformat(timespec="seconds")
         with self._lock, self._connect() as conn:
             dup = conn.execute(
-                "SELECT 1 FROM episodic_memories "
+                "SELECT id, importance, recall_count FROM episodic_memories "
                 "WHERE lower(content) = lower(?) LIMIT 1",
                 (c,),
             ).fetchone()
             if dup:
+                new_imp = min(10, max(int(dup["importance"]), imp) + 1)
+                new_rec = int(dup["recall_count"] or 0) + 1
+                conn.execute(
+                    "UPDATE episodic_memories "
+                    "SET importance = ?, recall_count = ?, last_recalled_at = ? "
+                    "WHERE id = ?",
+                    (new_imp, new_rec, now, dup["id"]),
+                )
                 return
             cur = conn.execute(
                 "INSERT INTO episodic_memories"
-                "(topic, content, importance, created_at) VALUES(?,?,?,?)",
+                "(topic, content, importance, created_at, recall_count, last_recalled_at) "
+                "VALUES(?,?,?,?,0,'')",
                 (t, c, imp, now),
             )
             conn.execute(
@@ -601,22 +627,116 @@ class ShinaMemory:
                 (cur.lastrowid, t, c),
             )
 
+    @staticmethod
+    def _effective_strength(
+        importance: int,
+        recall_count: int,
+        created_at: str,
+        last_recalled_at: str,
+        now: datetime,
+    ) -> float:
+        imp = max(1, min(10, int(importance)))
+        rec = max(0, int(recall_count))
+        anchor = (last_recalled_at or "").strip() or (created_at or "").strip()
+        days_old = 0.0
+        if anchor:
+            try:
+                days_old = max(
+                    0.0,
+                    (now - datetime.fromisoformat(anchor)).total_seconds() / 86400.0,
+                )
+            except ValueError:
+                days_old = 0.0
+        decay_rate = max(0.015, 0.14 - (imp * 0.012) - min(rec, 5) * 0.008)
+        decayed = imp * math.exp(-decay_rate * days_old)
+        return decayed + min(rec, 6) * 0.45
+
     def search_memories(
-        self, query: str, limit: int = 4
+        self,
+        query: str,
+        limit: int = 4,
+        now: Optional[datetime] = None,
+        reinforce: bool = True,
     ) -> List[Dict[str, Any]]:
         fts = _fts_query(query)
+        if not fts:
+            return []
+        cur_now = now or datetime.now()
+        cand_lim = max(12, limit * 4)
         with self._lock, self._connect() as conn:
-            rows = []
-            if fts:
-                rows = conn.execute(
-                    "SELECT m.topic, m.content, m.importance "
-                    "FROM episodic_fts "
-                    "JOIN episodic_memories m ON m.id = episodic_fts.rowid "
-                    "WHERE episodic_fts MATCH ? "
-                    "ORDER BY bm25(episodic_fts) LIMIT ?",
-                    (fts, limit),
-                ).fetchall()
+            rows = conn.execute(
+                "SELECT m.id, m.topic, m.content, m.importance, m.created_at, "
+                "m.recall_count, m.last_recalled_at, bm25(episodic_fts) AS rank "
+                "FROM episodic_fts "
+                "JOIN episodic_memories m ON m.id = episodic_fts.rowid "
+                "WHERE episodic_fts MATCH ? "
+                "ORDER BY bm25(episodic_fts) LIMIT ?",
+                (fts, cand_lim),
+            ).fetchall()
+            scored: List[tuple[float, Dict[str, Any]]] = []
+            for r in rows:
+                imp = int(r["importance"])
+                rec = int(r["recall_count"] or 0)
+                strength = self._effective_strength(
+                    imp, rec, str(r["created_at"]), str(r["last_recalled_at"] or ""), cur_now
+                )
+                if strength < 0.8 and imp <= 4 and rec == 0:
+                    continue
+                fts_score = -float(r["rank"] or 0.0)
+                score = fts_score * 1.5 + strength * 0.35
+                scored.append((
+                    score,
+                    {
+                        "id": int(r["id"]),
+                        "topic": r["topic"],
+                        "content": r["content"],
+                        "importance": imp,
+                        "recall_count": rec,
+                        "strength": round(strength, 2),
+                    },
+                ))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            chosen = [item[1] for item in scored[:limit]]
+            if reinforce and chosen:
+                now_iso = cur_now.isoformat(timespec="seconds")
+                conn.executemany(
+                    "UPDATE episodic_memories "
+                    "SET recall_count = recall_count + 1, last_recalled_at = ? "
+                    "WHERE id = ?",
+                    [(now_iso, item["id"]) for item in chosen],
+                )
+        return chosen
+
+    def list_memories(self, limit: int = 50) -> List[Dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, topic, content, importance, recall_count, "
+                "last_recalled_at, created_at "
+                "FROM episodic_memories ORDER BY id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
         return [dict(r) for r in rows]
+
+    def delete_memory(self, memory_id: int) -> bool:
+        mid = int(memory_id)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT id, topic, content FROM episodic_memories WHERE id = ?",
+                (mid,),
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                "INSERT INTO episodic_fts(episodic_fts, rowid, topic, content) "
+                "VALUES('delete', ?, ?, ?)",
+                (row["id"], row["topic"], row["content"]),
+            )
+            conn.execute(
+                "DELETE FROM episodic_memories WHERE id = ?",
+                (mid,),
+            )
+            return True
 
     def add_secret(
         self, title: str, content: str, min_trust: int = 55
@@ -704,7 +824,10 @@ class ShinaMemory:
             "Transkrip:",
             convo,
             "Balas HANYA JSON datar dengan kunci string (isi string kosong jika tidak ada):",
-            "- user_summary: fakta stabil baru ttg Sonatha yg jelas dia ucapkan, atau kosong",
+            "- user_summary: fakta stabil nyata ttg Sonatha yg jelas dia ucapkan "
+            "(BUKAN dugaan/cemburu/emosi sesaat), atau kosong",
+            "- user_summary_confirmed: true HANYA jika fakta di user_summary "
+            "benar-benar fakta nyata terkonfirmasi, selain itu false",
             "- mem_topic: topik bahasan utama sesi ini (2-4 kata) atau kosong",
             "- mem_content: 1 kalimat ringkas apa yg diceritakan Sonatha, atau kosong",
             "- mem_importance: angka 5 sampai 9",
@@ -723,7 +846,8 @@ class ShinaMemory:
         if not res:
             return False
         u_sum = str(res.get("user_summary", "")).strip()
-        if u_sum.lower() not in _PLACEHOLDER_VALS and len(u_sum) >= 8:
+        u_conf = res.get("user_summary_confirmed") is True
+        if u_conf and u_sum.lower() not in _PLACEHOLDER_VALS and len(u_sum) >= 8:
             self.merge_profile_note("user_summary", u_sum)
         mt = str(res.get("mem_topic", "")).strip()
         mc = str(res.get("mem_content", "")).strip()

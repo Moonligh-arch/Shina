@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
 from skills.pycairo_art import PycairoArtSkill
+from .attachments import prepare_attachments
 from .world import get_daily_world, mark_current_activity_shared
 from .llm import CancelToken, OllamaClient
 from .memory import MAX_SESSIONS, ShinaMemory, _safe_int
@@ -287,6 +288,7 @@ class ShinaEngine:
         self.idle_streak: int = 0
         self._sub_lock = threading.Lock()
         self._bg_threads: List[threading.Thread] = []
+        self._shutdown_done: bool = False
         self.current_session_id: int = (
             self.memory.get_or_create_active_session()
         )
@@ -335,12 +337,17 @@ class ShinaEngine:
         daily_world: str,
         mem_block: str,
         extra_cue: str = "",
+        attachments_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         now = datetime.now()
         due = self.state.get_due_promises()
+        due_threads = [
+            f"{t['topic']}: {t['detail']}"
+            for t in self.state.get_due_open_threads(now)
+        ]
         with self.state._lock:
             st = dict(self.state.data)
-        return {
+        snap: Dict[str, Any] = {
             "captured_at": now.isoformat(timespec="seconds"),
             "time_label": self.state.format_now_id(now),
             "mood": str(st.get("mood", "playful")),
@@ -352,10 +359,14 @@ class ShinaEngine:
             "wait_mode": str(st.get("wait_mode", "ngilang")),
             "wait_reason": str(st.get("wait_reason", "")),
             "due_promises": due,
+            "due_open_threads": due_threads,
             "daily_world": daily_world.strip(),
             "memory_context": mem_block.strip(),
             "extra_cue": extra_cue.strip(),
         }
+        if attachments_meta:
+            snap["attachments"] = attachments_meta
+        return snap
 
     # ------------------------------------------------------------------
     # Manajemen Sesi (Maks 5) & Koleksi Karya
@@ -903,16 +914,28 @@ class ShinaEngine:
     # Menggambar & Alam Bawah Sadar
     # ------------------------------------------------------------------
 
+    def _record_generated_artwork(
+        self, svg_path: Path, title: str
+    ) -> None:
+        with self.state._lock:
+            cur_mood = str(self.state.data.get("mood", "playful"))
+        art_id = self.memory.add_artwork(
+            title=title, file_path=svg_path, mood=cur_mood
+        )
+        self.last_artwork_path = svg_path
+        self.last_artwork_id = art_id
+        self.last_artwork_title = title[:80]
+
     def _maybe_autonomous_art(
         self,
         user_text: str,
         on_status: Optional[Callable[[str], None]] = None,
+        had_morning_greet: bool = False,
+        has_attachments: bool = False,
     ) -> str:
-        act, detail = self.art_skill.decide_art_action(
+        act, detail, comp = self.art_skill.decide_art_plan(
             user_text, self.state
         )
-        if act == "none":
-            return ""
         if act == "refuse":
             why = detail or "lagi kurang mood"
             return (
@@ -920,21 +943,42 @@ class ShinaEngine:
                 f"memilih menolak sekarang karena {why}. "
                 "Sampaikan penolakanmu dengan natural!]"
             )
+        if act == "none":
+            if (
+                not has_attachments
+                and (self._turn_count >= 2 or had_morning_greet)
+                and self.state.can_send_surprise_art()
+                and random.random() < 0.24
+            ):
+                send_s, subj, s_comp = self.art_skill.plan_surprise_art(
+                    user_text, self.state, had_morning_greet=had_morning_greet
+                )
+                if send_s:
+                    if on_status:
+                        on_status(
+                            "\n[🎨 Yumina Shina diam-diam menggambar kejutan kecil buat kamu...]\n"
+                        )
+                    svg_path, _err = self.art_skill.generate_svg(
+                        subj, composition=s_comp
+                    )
+                    if svg_path:
+                        self._record_generated_artwork(svg_path, subj)
+                        self.state.mark_surprise_art_sent()
+                        return (
+                            "\n[KEJUTAN SPONTAN: Kamu diam-diam baru saja "
+                            f"selesai menggambar '{subj}' sebagai hadiah kejutan "
+                            "kecil buat suamimu dan menyimpannya ke Koleksi Karya! "
+                            "Tunjukkan kejutan ini dengan lembut & tulus.]"
+                        )
+            return ""
         if on_status:
             on_status(
                 "\n[🎨 Yumina Shina ambil kertas & mulai menggambar buat kamu...]\n"
             )
-        svg_path, err = self.art_skill.generate_svg(detail)
+        svg_path, err = self.art_skill.generate_svg(detail, composition=comp)
         if svg_path:
-            with self.state._lock:
-                cur_mood = str(self.state.data.get("mood", "playful"))
             art_title = detail or user_text
-            art_id = self.memory.add_artwork(
-                title=art_title, file_path=svg_path, mood=cur_mood
-            )
-            self.last_artwork_path = svg_path
-            self.last_artwork_id = art_id
-            self.last_artwork_title = art_title[:80]
+            self._record_generated_artwork(svg_path, art_title)
             self.state.clear_due_promises()
             return (
                 "\n[SITUASI NYATA: Kamu BARU SAJA SELESAI "
@@ -1121,6 +1165,16 @@ class ShinaEngine:
                     f"{' '.join(str(m['content']).split())[:160]}"
                     for m in self.history[-6:-2]
                 )
+                active_threads = self.state.list_open_threads(now)
+                thread_hint = (
+                    "Thread menggantung aktif: "
+                    + " | ".join(
+                        f"{t['topic']} ({t['detail'][:50]})"
+                        for t in active_threads
+                    )
+                    if active_threads and substantive
+                    else ""
+                )
                 prompt_lines = [
                     "Kamu adalah alam bawah sadar Yumina Shina "
                     "(istri Sonatha; dipanggil Yum, Yumina, Shina, Shin, "
@@ -1131,6 +1185,7 @@ class ShinaEngine:
                     f"Mode tunggu awal: {prev_wait}"
                     + (f" ({prev_reason})" if prev_reason else ""),
                     sec_hint,
+                    thread_hint,
                     ("Chat sebelumnya:\n" + prev_ctx) if prev_ctx else "",
                     f"Dia berkata: {user_text[:700]}",
                     f"Yumina Shina menjawab: {reply[:260]}",
@@ -1178,21 +1233,30 @@ class ShinaEngine:
                         "muncul rahasia/perasaan terpendam baru, atau kosong \"\"",
                         "- new_secret_content: 1 kalimat rahasia baru "
                         "('Aku...') jika ada, atau kosong \"\"",
-                        "- user_fact: HANYA fakta stabil ttg dirinya yg jelas "
-                        "diucapkan 'Dia' (JANGAN catat ucapan/kegiatan Yumina "
-                        "Shina sendiri dan JANGAN simpan kondisi sesaat spt "
-                        "capek, ngantuk, bingung, atau basa-basi). Kosong \"\" jika tidak ada.",
+                        "- user_fact: HANYA fakta nyata stabil tentang 'Dia' yg "
+                        "eksplisit diucapkannya (pekerjaan, kebiasaan tetap, kesukaan)—"
+                        "JANGAN catat ucapan Yumina Shina sendiri, kondisi sesaat, "
+                        "atau dugaan/cemburu. Kosong \"\" jika tidak ada.",
+                        "- fact_confidence: 'confirmed' jika fakta nyata eksplisit, "
+                        "atau 'assumption' jika hanya tebakan/impression/emosi sesaat",
                         "- mem_topic: topik singkat (2-4 kata) jika 'Dia' "
                         "berbagi cerita/momen bermakna, atau kosong \"\"",
                         "- mem_content: 1 kalimat jelas ttg cerita 'Dia' "
                         "(bukan ucapan Yumina Shina!), atau kosong \"\"",
                         "- mem_importance: angka 4 sampai 10",
+                        "- open_thread_topic: topik singkat (2-4 kata) jika 'Dia' "
+                        "punya urusan/rencana/masalah menggantung untuk ditanyakan "
+                        "besok (misal proyek error, besok ujian/pergi), atau kosong \"\"",
+                        "- open_thread_detail: 1 kalimat ringkas apa yg dia hadapi/rencanakan, "
+                        "atau kosong \"\"",
+                        "- resolved_thread: nama topik thread aktif yg baru saja selesai "
+                        "diceritakan kelanjutannya oleh 'Dia', atau kosong \"\"",
                         "- inner_thought: 1 kalimat jujur isi hati Yumina Shina",
                     ])
                 prompt = "\n".join(prompt_lines)
                 res = self.llm.chat_json(
                     [{"role": "user", "content": prompt}],
-                    {"num_predict": 220 if substantive else 140},
+                    {"num_predict": 295 if substantive else 140},
                 )
                 if not res:
                     self._trace_mood_decision(
@@ -1224,15 +1288,33 @@ class ShinaEngine:
                     )
 
                 u_fact = _clean_extracted(res.get("user_fact"), min_len=10)
+                f_conf = str(res.get("fact_confidence", "")).strip().lower()
+                emotional_cloud = (
+                    prev_mood in {"jealous", "angry", "obsessed"}
+                    or _mood_after in {"jealous", "angry"}
+                    or _new_j >= 40
+                    or _jd > 0
+                )
                 if u_fact:
-                    self.memory.merge_profile_note(
-                        "user_summary", u_fact
-                    )
+                    if f_conf == "confirmed" and not emotional_cloud:
+                        self.memory.merge_profile_note(
+                            "user_summary", u_fact
+                        )
+                    elif not emotional_cloud:
+                        self.memory.add_memory("kesan sementara", u_fact, 3)
                 mt = _clean_extracted(res.get("mem_topic"), min_len=3)
                 mc = _clean_extracted(res.get("mem_content"), min_len=10)
                 if mt and mc:
                     imp = _safe_int(res.get("mem_importance"), 6)
                     self.memory.add_memory(mt, mc, imp)
+
+                res_t = _clean_extracted(res.get("resolved_thread"), min_len=3)
+                if res_t:
+                    self.state.resolve_open_thread(res_t)
+                ot_t = _clean_extracted(res.get("open_thread_topic"), min_len=3)
+                ot_d = _clean_extracted(res.get("open_thread_detail"), min_len=8)
+                if ot_t and ot_d:
+                    self.state.upsert_open_thread(ot_t, ot_d, now=now)
 
                 if thought and (
                     turn_no == 1 or turn_no % 3 == 0 or bool(mc)
@@ -1248,11 +1330,44 @@ class ShinaEngine:
         self,
         user_text: str,
         on_status: Optional[Callable[[str], None]] = None,
+        attachments: Optional[List[str]] = None,
     ) -> Generator[str, None, None]:
         self.idle_streak = 0
         self.last_artwork_path = None
         self.last_artwork_id = None
         self.last_artwork_title = ""
+
+        att = (
+            prepare_attachments(attachments)
+            if attachments
+            else {
+                "images_b64": [],
+                "image_names": [],
+                "image_paths": [],
+                "doc_blocks": [],
+                "doc_names": [],
+                "warnings": [],
+            }
+        )
+        clean_text = user_text.strip()
+        att_tags = [f"[📷 {n}]" for n in att["image_names"]] + [
+            f"[📄 {n}]" for n in att["doc_names"]
+        ]
+        stored_user_text = (
+            (" ".join(att_tags) + ("\n" + clean_text if clean_text else "")).strip()
+            if att_tags
+            else clean_text
+        )
+        if not stored_user_text:
+            return
+        att_meta = (
+            {
+                "images": att["image_names"],
+                "documents": att["doc_names"],
+            }
+            if att_tags
+            else None
+        )
 
         self.state.sync_sleep_cycle()
         if self.state.is_asleep():
@@ -1261,7 +1376,7 @@ class ShinaEngine:
             yield mumble
             badge = self.get_badge()
             self._turn_count += 1
-            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "user", "content": stored_user_text})
             self.history.append({"role": "assistant", "content": mumble})
             if len(self.history) > HISTORY_LIMIT * 2:
                 self.history = self.history[-HISTORY_LIMIT:]
@@ -1271,11 +1386,12 @@ class ShinaEngine:
                 extra_cue=(
                     "Ketiduran pulas larut malam; hanya bergumam tidur singkat."
                 ),
+                attachments_meta=att_meta,
             )
             self.memory.append_message(
                 self.current_session_id,
                 "user",
-                user_text,
+                stored_user_text,
                 source="chat",
             )
             self.memory.append_message(
@@ -1293,7 +1409,7 @@ class ShinaEngine:
             self.state.save()
             return
 
-        quick_wm = _quick_detect_wait_mode(user_text)
+        quick_wm = _quick_detect_wait_mode(clean_text)
         with self.state._lock:
             current_wm = self.state.data.get("wait_mode", "ngilang")
 
@@ -1308,34 +1424,65 @@ class ShinaEngine:
             closeness = int(self.state.data.get("closeness", 45))
         self.state.save()
 
+        mem_query = clean_text or " ".join(att["image_names"] + att["doc_names"])
         mem_block = self.memory.build_memory_context(
-            user_text, closeness
+            mem_query, closeness
         )
         daily_world = get_daily_world()
+        had_morning_greet = self.state.has_morning_greeting()
         art_note = self._maybe_autonomous_art(
-            user_text, on_status=on_status
+            clean_text,
+            on_status=on_status,
+            had_morning_greet=had_morning_greet,
+            has_attachments=bool(att_tags),
         )
         ctx_snap = self._build_context_snapshot(
             daily_world=daily_world,
             mem_block=mem_block,
             extra_cue=art_note,
+            attachments_meta=att_meta,
         )
         sys_prompt = build_system_prompt(
             self.state, mem_block, daily_world=daily_world
         )
         sys_prompt += art_note
 
-        had_morning_greet = self.state.has_morning_greeting()
         if had_morning_greet:
             sys_prompt += (
                 "\n[SITUASI PAGI: Ini chat pertama pagi ini setelah bangun "
                 "tidur. Selipkan sapaan pagi hangat singkat yang nyambung "
                 "dengan pesannya.]"
             )
+        if att["images_b64"]:
+            sys_prompt += (
+                "\n[LAMPIRAN VISUAL: Suamimu melampirkan gambar/foto. Lihat detail "
+                "gambar tersebut langsung dan komentari dengan natural sesuai "
+                "kepribadianmu.]"
+            )
+        if att["doc_blocks"]:
+            sys_prompt += (
+                "\n[LAMPIRAN FILE: Suamimu melampirkan isi teks file di bawah. "
+                "Baca isinya dengan cermat dan tanggapi intinya secara hangat & jelas.]"
+            )
 
-        msgs = [{"role": "system", "content": sys_prompt}]
+        turn_content = clean_text
+        if not turn_content:
+            if att["images_b64"] and att["doc_blocks"]:
+                turn_content = "Lihat gambar dan baca file yang aku kirim ini ya."
+            elif att["images_b64"]:
+                turn_content = "Lihat gambar/foto yang aku kirim ini ya."
+            else:
+                turn_content = "Tolong baca file yang aku kirim ini ya."
+        if att["doc_blocks"]:
+            turn_content = turn_content + "\n\n" + "\n\n".join(att["doc_blocks"])
+
+        user_msg: Dict[str, Any] = {"role": "user", "content": turn_content}
+        if att["images_b64"]:
+            user_msg["images"] = att["images_b64"]
+
+        msgs: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         msgs.extend(self.history[-HISTORY_LIMIT:])
-        msgs.append({"role": "user", "content": user_text})
+        msgs.append(user_msg)
 
         with self.state._lock:
             cur_mood = str(self.state.data.get("mood", "playful"))
@@ -1352,7 +1499,7 @@ class ShinaEngine:
         if reply:
             badge = self.get_badge()
             self._turn_count += 1
-            self.history.append({"role": "user", "content": user_text})
+            self.history.append({"role": "user", "content": stored_user_text})
             self.history.append({"role": "assistant", "content": reply})
             if len(self.history) > HISTORY_LIMIT * 2:
                 self.history = self.history[-HISTORY_LIMIT:]
@@ -1360,7 +1507,7 @@ class ShinaEngine:
             self.memory.append_message(
                 self.current_session_id,
                 "user",
-                user_text,
+                stored_user_text,
                 source="chat",
             )
             self.memory.append_message(
@@ -1373,12 +1520,19 @@ class ShinaEngine:
                 context_snapshot=ctx_snap,
             )
             self._subconscious_tick_async(
-                user_text, reply, self._turn_count
+                stored_user_text, reply, self._turn_count
             )
             if had_morning_greet:
                 self.state.mark_morning_greeted()
 
-    def shutdown(self, timeout: float = 15.0) -> None:
+    def shutdown(self, timeout: float = 15.0, reflect: bool = True) -> None:
+        if self._shutdown_done:
+            return
+        self._shutdown_done = True
+        if reflect:
+            self.archive_current_session_async()
         for t in list(self._bg_threads):
             if t.is_alive():
                 t.join(timeout=timeout)
+        self.state.flush_background(timeout=min(timeout, 5.0))
+        self.state.save()

@@ -281,6 +281,48 @@ def cmd_archive_correct(args: list[str]) -> None:
     print(f"✅ Balasan arsip #{aid} berhasil dipoles & ditandai 'approved'!")
 
 
+def cmd_memory_list(args: list[str]) -> None:
+    from shina_core.memory import ShinaMemory
+
+    limit = 30
+    if args:
+        try:
+            limit = int(args[0])
+        except ValueError:
+            print("❌ Batas jumlah harus berupa angka.")
+            sys.exit(1)
+
+    rows = ShinaMemory().list_memories(limit=limit)
+    if not rows:
+        print("📭 Belum ada ingatan episodik tersimpan.")
+        return
+    print(f"🧠 Daftar Ingatan Episodik ({len(rows)} terbaru):")
+    for m in rows:
+        print(
+            f"  • [#{m['id']}] (imp={m['importance']}) "
+            f"{m['topic']} — {m['content']} ({m['created_at']})"
+        )
+
+
+def cmd_memory_forget(args: list[str]) -> None:
+    from shina_core.memory import ShinaMemory
+
+    if not args:
+        print("Gunakan: python manage.py memory:forget <MEMORY_ID>")
+        sys.exit(1)
+    try:
+        mid = int(args[0])
+    except ValueError:
+        print("❌ MEMORY_ID harus berupa angka.")
+        sys.exit(1)
+
+    ok = ShinaMemory().delete_memory(mid)
+    if not ok:
+        print(f"❌ Ingatan #{mid} tidak ditemukan.")
+        sys.exit(1)
+    print(f"🗑️  Ingatan #{mid} berhasil dihapus dari memori & indeks FTS5.")
+
+
 def main() -> None:
     cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "help"
     rest = sys.argv[2:]
@@ -298,6 +340,10 @@ def main() -> None:
         cmd_archive_status(rest)
     elif cmd == "archive:correct":
         cmd_archive_correct(rest)
+    elif cmd == "memory:list":
+        cmd_memory_list(rest)
+    elif cmd == "memory:forget":
+        cmd_memory_forget(rest)
     else:
         print("Perintah manage.py Yumina Shina:")
         print("  python manage.py key:generate    # Buat .env & kunci acak baru")
@@ -307,6 +353,8 @@ def main() -> None:
         print("  python manage.py archive:stats   # Rekap arsip percakapan & kurasi")
         print("  python manage.py archive:status <status> <--session ID|--id ID>")
         print('  python manage.py archive:correct <archive_id> "<balasan polesan>"')
+        print("  python manage.py memory:list [limit]   # Lihat daftar ingatan episodik")
+        print("  python manage.py memory:forget <id>    # Hapus ingatan episodik berdasarkan ID")
 
 
 if __name__ == "__main__":

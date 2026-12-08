@@ -75,7 +75,7 @@ class OllamaClient:
 
     def chat_stream(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[Dict[str, Any]] = None,
         cancel_token: Optional[CancelToken] = None,
     ) -> Generator[str, None, None]:
@@ -128,7 +128,7 @@ class OllamaClient:
 
     def chat_json(
         self,
-        messages: List[Dict[str, str]],
+        messages: List[Dict[str, Any]],
         options: Optional[Dict[str, Any]] = None,
         cancel_token: Optional[CancelToken] = None,
     ) -> Optional[Dict[str, Any]]:

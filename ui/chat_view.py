@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -58,7 +59,18 @@ class ChatView(QScrollArea):
             ),
         )
 
-    def add_user_bubble(self, text: str) -> None:
+    def add_user_bubble(
+        self,
+        text: str,
+        image_paths: Optional[List[str]] = None,
+        doc_names: Optional[List[str]] = None,
+    ) -> None:
+        clean_txt = text.strip()
+        imgs = [p for p in (image_paths or []) if Path(p).is_file()]
+        docs = [d for d in (doc_names or []) if d.strip()]
+        if not clean_txt and not imgs and not docs:
+            return
+
         row = QHBoxLayout()
         row.setContentsMargins(0, 8, 0, 0)
         row.addStretch(1)
@@ -74,17 +86,43 @@ class ChatView(QScrollArea):
         )
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(6)
 
-        lbl = QLabel(text)
-        lbl.setTextFormat(Qt.TextFormat.PlainText)
-        lbl.setWordWrap(True)
-        lbl.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-        )
-        lbl.setStyleSheet(
-            "color: #f4f6ff; font-size: 13.5px; background: none;"
-        )
-        lay.addWidget(lbl)
+        for img_path in imgs:
+            pix = QPixmap(img_path)
+            if not pix.isNull():
+                scaled = pix.scaled(
+                    220,
+                    160,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                pic_lbl = QLabel()
+                pic_lbl.setPixmap(scaled)
+                pic_lbl.setStyleSheet(
+                    "border-radius: 8px; background: #1c2442; padding: 2px;"
+                )
+                lay.addWidget(pic_lbl)
+
+        for doc in docs:
+            doc_lbl = QLabel(f"📄 {doc}")
+            doc_lbl.setStyleSheet(
+                "color: #dce4ff; font-size: 12px; font-weight: 600;"
+                " background: #222c50; border-radius: 7px; padding: 4px 8px;"
+            )
+            lay.addWidget(doc_lbl)
+
+        if clean_txt:
+            lbl = QLabel(clean_txt)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setWordWrap(True)
+            lbl.setTextInteractionFlags(
+                Qt.TextInteractionFlag.TextSelectableByMouse
+            )
+            lbl.setStyleSheet(
+                "color: #f4f6ff; font-size: 13.5px; background: none;"
+            )
+            lay.addWidget(lbl)
 
         row.addWidget(card)
         self._vbox.insertLayout(self._vbox.count() - 1, row)

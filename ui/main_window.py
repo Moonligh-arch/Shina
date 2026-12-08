@@ -1,11 +1,13 @@
 import random
 import threading
 from datetime import datetime
-from typing import Iterable, Optional, Set
+from pathlib import Path
+from typing import Iterable, List, Optional, Set
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtCore import QMimeData, QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QImage, QKeyEvent
 from PySide6.QtWidgets import (
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -18,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from shina_core.attachments import classify_attachment, save_clipboard_image
 from shina_core.engine import ShinaEngine
 from shina_core.llm import CancelToken
 from .avatar_canvas import AvatarCanvas
@@ -52,6 +55,7 @@ class StreamWorker(QObject):
         morning_mode: bool = False,
         bubble_delay_range: Optional[tuple[float, float]] = None,
         max_bubbles: int = 10,
+        attachments: Optional[List[str]] = None,
     ) -> None:
         super().__init__()
         self._engine = engine
@@ -60,6 +64,7 @@ class StreamWorker(QObject):
         self._morning_mode = morning_mode
         self._bubble_delay_range = bubble_delay_range
         self._max_bubbles = max(1, int(max_bubbles))
+        self._attachments = list(attachments or [])
         self._cancel_token = CancelToken()
         self._thread = threading.Thread(
             target=self._run,
@@ -198,7 +203,9 @@ class StreamWorker(QObject):
                     self.chunk_ready.emit(s)
 
             stream = self._engine.chat_stream(
-                self._text, on_status=on_st
+                self._text,
+                on_status=on_st,
+                attachments=self._attachments,
             )
             try:
                 ok = self._pump_stream_bubbles(stream, is_idle=False)
@@ -222,6 +229,7 @@ class ChatInputBox(QPlainTextEdit):
 
     textEdited = Signal(str)
     returnPressed = Signal()
+    imagePasted = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -270,6 +278,21 @@ class ChatInputBox(QPlainTextEdit):
         super().resizeEvent(event)
         self._sync_height()
 
+    def canInsertFromMimeData(self, source: QMimeData) -> bool:
+        if source.hasImage():
+            return True
+        return super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source: QMimeData) -> None:
+        if source.hasImage():
+            img = source.imageData()
+            if isinstance(img, QImage) and not img.isNull():
+                saved = save_clipboard_image(img)
+                if saved:
+                    self.imagePasted.emit(saved)
+                    return
+        super().insertFromMimeData(source)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if event.modifiers() & (
@@ -291,6 +314,8 @@ class MainWindow(QMainWindow):
         self.engine = engine or ShinaEngine()
         self._worker: Optional[StreamWorker] = None
         self._idle_bubble_open: bool = False
+        self._pending_attachments: List[str] = []
+        self.setAcceptDrops(True)
         self.setWindowTitle("Yumina Shina")
         self.resize(980, 640)
         self.setMinimumSize(780, 500)
@@ -397,6 +422,20 @@ class MainWindow(QMainWindow):
         )
         c_lay.addWidget(self.chat, 1)
 
+        self._attach_strip = QFrame()
+        self._attach_strip.setStyleSheet(
+            "QFrame {"
+            " background: #141828;"
+            " border-top: 1px solid #1f2438;"
+            "}"
+        )
+        self._attach_lay = QHBoxLayout(self._attach_strip)
+        self._attach_lay.setContentsMargins(16, 6, 16, 4)
+        self._attach_lay.setSpacing(6)
+        self._attach_lay.addStretch(1)
+        self._attach_strip.hide()
+        c_lay.addWidget(self._attach_strip)
+
         bar = QFrame()
         bar.setStyleSheet(
             "QFrame {"
@@ -407,6 +446,24 @@ class MainWindow(QMainWindow):
         blay = QHBoxLayout(bar)
         blay.setContentsMargins(16, 12, 16, 12)
         blay.setSpacing(10)
+
+        self.btn_attach = QPushButton("📎")
+        self.btn_attach.setFixedSize(44, 44)
+        self.btn_attach.setToolTip(
+            "Lampirkan gambar (Vision) atau file teks/kode/PDF ringan"
+        )
+        self.btn_attach.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_attach.setStyleSheet(
+            "QPushButton {"
+            " background: #1b2032; color: #c7d1f5;"
+            " border: 1px solid #2a314d; border-radius: 12px;"
+            " font-size: 16px;"
+            "}"
+            "QPushButton:hover { background: #262d47; border-color: #ff7597; }"
+            "QPushButton:disabled { color: #5c647d; }"
+        )
+        self.btn_attach.clicked.connect(self._on_pick_attachments)
+        blay.addWidget(self.btn_attach, 0, Qt.AlignmentFlag.AlignBottom)
 
         self.inp = ChatInputBox()
         self.inp.setPlaceholderText(
@@ -423,6 +480,7 @@ class MainWindow(QMainWindow):
         )
         self.inp.textEdited.connect(self._on_user_typing)
         self.inp.returnPressed.connect(self._on_send)
+        self.inp.imagePasted.connect(lambda p: self._add_attachments([p]))
         blay.addWidget(self.inp, 1)
 
         self.btn_send = QPushButton("Kirim")
@@ -503,7 +561,7 @@ class MainWindow(QMainWindow):
     def _on_idle_timeout(self) -> None:
         if self._worker and self._worker.isRunning():
             return
-        if self.inp.text().strip():
+        if self.inp.text().strip() or self._pending_attachments:
             self._idle_timer.start(25000)
             return
         if self.stack.currentIndex() != 0:
@@ -537,7 +595,11 @@ class MainWindow(QMainWindow):
     def _maybe_morning_greeting(self) -> None:
         if self._worker and self._worker.isRunning():
             return
-        if self.stack.currentIndex() != 0 or self.inp.text().strip():
+        if (
+            self.stack.currentIndex() != 0
+            or self.inp.text().strip()
+            or self._pending_attachments
+        ):
             return
         if not self.engine.has_pending_morning_greeting():
             return
@@ -724,6 +786,7 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool, lock_input: bool = True) -> None:
         locked = busy and lock_input
         self.inp.setEnabled(not locked)
+        self.btn_attach.setEnabled(not locked)
         self.btn_send.setEnabled(not locked)
         self.btn_new.setEnabled(not locked)
         self.btn_history.setEnabled(not locked)
@@ -754,6 +817,100 @@ class MainWindow(QMainWindow):
         self._schedule_next_idle()
         self.inp.setFocus()
 
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                if u.isLocalFile() and classify_attachment(Path(u.toLocalFile())) != "unsupported":
+                    event.acceptProposedAction()
+                    return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if event.mimeData().hasUrls():
+            paths = [
+                u.toLocalFile()
+                for u in event.mimeData().urls()
+                if u.isLocalFile()
+            ]
+            if paths:
+                self._add_attachments(paths)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+    def _on_pick_attachments(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Lampirkan Gambar atau Dokumen",
+            "",
+            "Semua Lampiran (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.txt *.md *.py *.json *.yaml *.yml *.toml *.csv *.log *.pdf *.html *.css *.js *.ts *.sql *.sh);;"
+            "Gambar (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;"
+            "Dokumen & Kode (*.txt *.md *.py *.pdf *.json *.csv *.log *.yaml *.yml *.sh)",
+        )
+        if files:
+            self._add_attachments(files)
+
+    def _add_attachments(self, paths: List[str]) -> None:
+        for raw in paths:
+            p = Path(raw)
+            if not p.is_file():
+                continue
+            kind = classify_attachment(p)
+            if kind == "unsupported":
+                self.chat.add_notice(f"Format belum didukung: {p.name}")
+                continue
+            resolved = str(p.resolve())
+            if resolved in self._pending_attachments:
+                continue
+            same_kind = sum(
+                1 for item in self._pending_attachments
+                if classify_attachment(Path(item)) == kind
+            )
+            if same_kind >= 2:
+                lbl = "gambar" if kind == "image" else "dokumen"
+                self.chat.add_notice(f"Maksimal 2 {lbl} per pesan ya.")
+                continue
+            self._pending_attachments.append(resolved)
+        self._refresh_attachment_strip()
+
+    def _remove_attachment(self, path_str: str) -> None:
+        self._pending_attachments = [
+            item for item in self._pending_attachments if item != path_str
+        ]
+        self._refresh_attachment_strip()
+
+    def _clear_attachments(self) -> None:
+        self._pending_attachments.clear()
+        self._refresh_attachment_strip()
+
+    def _refresh_attachment_strip(self) -> None:
+        while self._attach_lay.count() > 1:
+            sub = self._attach_lay.takeAt(0)
+            if sub.widget():
+                sub.widget().deleteLater()
+        if not self._pending_attachments:
+            self._attach_strip.hide()
+            return
+        for idx, p_str in enumerate(self._pending_attachments):
+            p = Path(p_str)
+            icon = "🖼️" if classify_attachment(p) == "image" else "📄"
+            short = p.name if len(p.name) <= 22 else p.name[:19] + "…"
+            chip = QPushButton(f"{icon} {short}  ✕")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setStyleSheet(
+                "QPushButton {"
+                " background: #222842; color: #dfe6ff;"
+                " border: 1px solid #353e63; border-radius: 8px;"
+                " padding: 4px 10px; font-size: 11.5px;"
+                "}"
+                "QPushButton:hover { background: #33253a; border-color: #ff7597; }"
+            )
+            chip.clicked.connect(
+                lambda _c=False, target=p_str: self._remove_attachment(target)
+            )
+            self._attach_lay.insertWidget(idx, chip)
+        self._attach_strip.show()
+
     def _on_send(self) -> None:
         if self._worker and self._worker.isRunning():
             if self._worker.is_idle:
@@ -762,21 +919,29 @@ class MainWindow(QMainWindow):
                 return
         raw_txt = self.inp.text().replace("\r\n", "\n")
         txt = "\n".join(line.rstrip() for line in raw_txt.split("\n")).strip()
-        if not txt:
+        atts = list(self._pending_attachments)
+        if not txt and not atts:
             return
         self._idle_timer.stop()
         if self.stack.currentIndex() != 0:
             self.stack.setCurrentIndex(0)
             self._refresh_artworks_badge()
         self.inp.clear()
-        self.chat.add_user_bubble(txt)
+        self._clear_attachments()
+        img_paths = [
+            p for p in atts if classify_attachment(Path(p)) == "image"
+        ]
+        doc_names = [
+            Path(p).name for p in atts if classify_attachment(Path(p)) == "document"
+        ]
+        self.chat.add_user_bubble(txt, image_paths=img_paths, doc_names=doc_names)
         self._sync_avatar()
         self.chat.start_shina_bubble(self.engine.get_badge())
         self._idle_bubble_open = True
         self._set_busy(True, lock_input=True)
 
         self._worker = StreamWorker(
-            self.engine, txt, idle_mode=False
+            self.engine, txt, idle_mode=False, attachments=atts
         )
         self._worker.next_bubble_ready.connect(
             self._on_next_bubble_ready
@@ -790,7 +955,11 @@ class MainWindow(QMainWindow):
     def _maybe_morning_greeting(self) -> None:
         if self._worker and self._worker.isRunning():
             return
-        if self.stack.currentIndex() != 0 or self.inp.text().strip():
+        if (
+            self.stack.currentIndex() != 0
+            or self.inp.text().strip()
+            or self._pending_attachments
+        ):
             return
         if not self.engine.has_pending_morning_greeting():
             return
@@ -835,6 +1004,7 @@ class MainWindow(QMainWindow):
         self._sync_timer.stop()
         self._idle_timer.stop()
         self.avatar.hide()
+        self.hide()
         if self._worker and self._worker.isRunning():
             for sig in (
                 self._worker.idle_bubble_ready,
@@ -847,5 +1017,5 @@ class MainWindow(QMainWindow):
                 except RuntimeError:
                     pass
             self._worker.cancel(timeout=0.8)
-        self.engine.shutdown(timeout=1.5)
+        self.engine.shutdown(timeout=8.0)
         super().closeEvent(event)
