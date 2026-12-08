@@ -105,44 +105,44 @@ def _pick_bubble_plan(
     """Tentukan jumlah maksimal bubble, granularitas pecah, & jeda antar-bubble."""
     r = rng.random()
     if mood in {"warm", "chill", "sleepy"}:
-        max_b, gran = (1, "none") if r < 0.76 else (2, "sentence")
+        max_b, gran = (2, "newline") if r < 0.72 else (3, "sentence")
     elif mood == "playful":
-        if r < 0.55:
-            max_b, gran = 1, "none"
+        if r < 0.50:
+            max_b, gran = 2, "newline"
         elif r < 0.85:
             max_b, gran = rng.randint(2, 3), "sentence"
         else:
-            max_b, gran = rng.randint(3, 5), "clause"
+            max_b, gran = rng.randint(3, 4), "clause"
     elif mood == "obsessed":
-        if r < 0.32:
-            max_b, gran = 1, "none"
-        elif r < 0.72:
+        if r < 0.35:
+            max_b, gran = 2, "newline"
+        elif r < 0.78:
             max_b, gran = rng.randint(2, 4), "sentence"
         else:
-            max_b, gran = rng.randint(4, 7), "clause"
+            max_b, gran = rng.randint(3, 5), "clause"
     elif mood == "flustered":
-        if r < 0.25:
-            max_b, gran = 1, "none"
-        elif r < 0.60:
+        if r < 0.30:
+            max_b, gran = 2, "newline"
+        elif r < 0.70:
             max_b, gran = rng.randint(2, 3), "sentence"
         else:
-            max_b, gran = rng.randint(4, 7), "clause"
+            max_b, gran = rng.randint(3, 5), "clause"
     elif mood in {"pouty", "sad"}:
-        if r < 0.42:
-            max_b, gran = 1, "none"
-        elif r < 0.75:
+        if r < 0.45:
+            max_b, gran = 2, "newline"
+        elif r < 0.82:
             max_b, gran = rng.randint(2, 3), "sentence"
         else:
-            max_b, gran = rng.randint(4, 6), "clause"
+            max_b, gran = rng.randint(3, 4), "clause"
     elif mood in {"annoyed", "jealous", "angry"}:
-        if r < 0.28:
-            max_b, gran = 1, "none"
-        elif r < 0.52:
-            max_b, gran = rng.randint(2, 3), "sentence"
+        if r < 0.30:
+            max_b, gran = 2, "newline"
+        elif r < 0.68:
+            max_b, gran = rng.randint(2, 4), "sentence"
         else:
-            max_b, gran = rng.randint(4, 9), "clause"
+            max_b, gran = rng.randint(3, 5), "clause"
     else:
-        max_b, gran = 1, "none"
+        max_b, gran = 2, "newline"
 
     if gran == "clause" or mood in {"angry", "annoyed", "flustered"}:
         delay = (0.38, 0.65)
@@ -192,7 +192,7 @@ def _shape_bubble_stream(
                 )
 
         if granularity in {"sentence", "clause"}:
-            min_s = 3 if granularity == "clause" else 14
+            min_s = 8 if granularity == "clause" else 14
             for m_s in _SENTENCE_SPLIT_RE.finditer(text):
                 left = text[: m_s.end()]
                 if (
@@ -209,7 +209,7 @@ def _shape_bubble_stream(
                 left = text[: m_c.start()]
                 if (
                     (emitted_len > 0 or bool(left.strip(" .")))
-                    and (emitted_len + len(left.strip(" ."))) >= 2
+                    and (emitted_len + len(left.strip(" ."))) >= 22
                 ):
                     candidates.append(
                         (m_c.start(), m_c.end(), left.rstrip(", "))
@@ -766,11 +766,9 @@ class ShinaEngine:
             msgs.append({
                 "role": "user",
                 "content": (
-                    f"[SITUASI MENUNGGU ({limit_lbl}) — SUAMIMU BELUM "
-                    f"MENGETIK CHAT BARU]\n{cue}\n"
-                    "Kirim chat singkat alami ke suamimu (1-2 kalimat pendek, "
-                    "atau 2 gelembung pendek dipisah \\n\\n). Jangan mengulang "
-                    "celetukanmu sebelumnya, dan jangan pura-pura dia barusan membalas."
+                    f"[Suamimu belum ngetik lagi ({limit_lbl})]\n{cue}\n"
+                    "Kirim chat WA pendek yang santai & natural (1-2 kalimat pendek aja, "
+                    "jangan ngulang chat barusan atau pura-pura dia udah bales)."
                 ),
             })
 
@@ -1449,9 +1447,8 @@ class ShinaEngine:
 
         if had_morning_greet:
             sys_prompt += (
-                "\n[SITUASI PAGI: Ini chat pertama pagi ini setelah bangun "
-                "tidur. Selipkan sapaan pagi hangat singkat yang nyambung "
-                "dengan pesannya.]"
+                "\n[Konteks pagi: baru bangun tidur, selipin sapaan pagi "
+                "singkat yang manis dan nyambung sama pesannya.]"
             )
         if att["images_b64"]:
             sys_prompt += (

@@ -12,10 +12,10 @@ DEFAULT_MODEL = "qwen3.5:4b"
 CHAT_OPTIONS = {
     "num_ctx": 4096,
     "num_predict": 220,
-    "temperature": 0.65,
-    "top_p": 0.85,
-    "top_k": 30,
-    "repeat_penalty": 1.04,
+    "temperature": 0.84,
+    "top_p": 0.92,
+    "top_k": 50,
+    "repeat_penalty": 1.06,
     "stop": [
         "\nUser:", "\nKamu:", "\nDia:",
         "\nSonatha:", "\nPengguna:",

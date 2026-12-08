@@ -795,16 +795,14 @@ class ShinaMemory:
         lines: List[str] = []
         if profile.get("user_summary"):
             lines.append(
-                "- Fakta latar tentang suamimu (hanya latar belakang, JANGAN "
-                "diungkit kalau tidak nyambung dengan pesannya sekarang): "
+                "- Latar tentang dia (ungkit kalau nyambung aja): "
                 + profile["user_summary"]
             )
         for m in memories:
             lines.append(f"- Ingatan ({m['topic']}): {m['content']}")
         for s in unlocked:
             lines.append(
-                "- Rahasia hatimu yg mulai boleh dibuka kalau pas: "
-                f"{s['content']}"
+                f"- Isi hati terpendam yang mulai boleh dibuka kalau pas: {s['content']}"
             )
         return "\n".join(lines)
 

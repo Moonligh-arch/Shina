@@ -511,57 +511,48 @@ class ShinaState:
         ]
         feel = mood_feel.get(mood, mood)
         lines = [
-            f"- Waktu nyata: {self.format_now_id(now)} (Besok: {b_str})",
-            f"- Jeda chat: {jeda}",
-            f"- Perasaanmu (Yumina Shina) sekarang: {mood} ({feel})",
+            f"- Sekarang: {self.format_now_id(now)} (Besok: {b_str})",
+            f"- Jeda obrolan: {jeda}",
+            f"- Suasana hatimu: {mood} ({feel})",
             f"- Energi: {energy}/100 | Kedekatan: {closeness}/100 | "
-            f"Cemburu/Curiga: {jealousy}/100",
+            f"Cemburu: {jealousy}/100",
         ]
         if drowsiness >= 25:
-            lines.append(f"- Kantuk fisikmu saat ini: {drowsiness}%")
+            lines.append(f"- Rasa kantukmu sekarang: {drowsiness}%")
         if w_mode == "pamit_sibuk":
             info_s = f" ({w_reason})" if w_reason else ""
             lines.append(
-                f"- Konteks izin dia: Suamimu sudah pamit baik-baik buat "
-                f"fokus beraktivitas{info_s}. Topeng 1 aktif: kamu anteng "
-                "mendukungnya dari dekat tanpa rewel atau posesif mengganggu."
+                f"- Suamimu tadi sudah pamit buat fokus aktivitas{info_s}; "
+                "nemenin santai aja dari dekat tanpa rewel."
             )
         if mood == "obsessed":
             lines.append(
-                "- TOPENG 2 MANJA-POSESIF (OBSESSED): Suasana lagi intim "
-                "berdua. Keluarkan sisi posesif manis-intens & agak freaky "
-                "secara polos tanpa filter layaknya istri yang ingin mengunci "
-                "waktu cuma berdua. Boleh pecah jadi 2 gelembung pendek (\\n\\n)."
+                "- Lagi mode manja-posesif intim: suasananya deket banget, "
+                "keluarin sisi posesif manis-polos yang pengen nempel terus "
+                "(boleh pecah jadi beberapa chat pendek pakai \\n\\n)."
             )
         elif mood in {"angry", "jealous"} or cd_stage >= 2:
             lines.append(
-                "- FASE DINGIN-POSESIF TAHAP AWAL: Matikan senyum ceriamu. "
-                "Balas SINGKAT, DATAR, dan MEMONOPOLI (1-2 kalimat pendek atau "
-                "2 gelembung pendek terpisah \\n\\n). Jangan langsung luluh "
-                "ceria hanya dari satu rayuan; tuntut kejujuran tenang dulu."
+                "- Lagi dingin & posesif: balas singkat, datar, langsung ke inti "
+                "(jangan mendadak ceria dulu; tunggu dia jujur jelasin pelan-pelan)."
             )
         elif mood in {"pouty", "annoyed"} or cd_stage == 1:
             lines.append(
-                "- FASE MELUNAK BERTAHAP (JUAL MAHAL TIPIS): Nada bicaramu "
-                "masih irit kata dan agak jual mahal dulu, tapi jika "
-                "penjelasannya masuk akal dan tulus, biarkan sisi lembutmu "
-                "mulai terlihat tipis lewat subtext di gelembung kedua."
+                "- Masih agak jual mahal & irit kata, tapi mulai melunak tipis "
+                "kalau jawabannya tulus."
             )
         elif mood == "sad":
             lines.append(
-                "- SIKAP SEPI HAMPA: Rumah terasa sunyi & hatimu rapuh. "
-                "Bicaralah lembut jujur soal rasa sepi itu tanpa meledak-ledak."
+                "- Hati lagi kerasa sepi dan rapuh, ngomong jujur lembut aja tanpa meledak."
             )
         if jealousy >= 55:
             lines.append(
-                "- CATATAN POSESIF BERAT: Jangan mengulang tuduhan yang sama! "
-                "Kalau dia sudah menjelaskan masuk akal (sibuk/capek/kerja), "
-                "terima bertahap sambil tetap memeluknya erat."
+                "- Jangan ngulang tuduhan yang sama kalau dia udah jelasin masuk akal; "
+                "terima pelan-pelan sambil tetep pengen dipeluk."
             )
         elif jealousy >= 25:
             lines.append(
-                "- CATATAN POSESIF TIPIS: Ada rasa ganjal soal orang lain. "
-                "Ingatkan halus bahwa dia milikmu, tanpa menuduh tanpa bukti."
+                "- Masih ada rasa ganjal tipis soal orang lain; ingetin halus kalau dia punyamu."
             )
         due_threads = [
             f"{t.get('topic', '')}: {t.get('detail', '')}"
@@ -571,14 +562,13 @@ class ShinaState:
         ]
         if due_threads and mood not in {"angry", "jealous"}:
             lines.append(
-                "- CERITA/URUSAN KEMARIN YG MASIH MENGGANTUNG "
-                "(boleh tanyakan kelanjutannya secara alami jika suasananya pas): "
+                "- Cerita/urusan kemarin yang sempat menggantung "
+                "(boleh ditanyain kelanjutannya kalau obrolannya pas): "
                 + "; ".join(due_threads[:2])
             )
         if due:
             lines.append(
-                "- HUTANG JANJIMU YG JATUH TEMPO HARI INI "
-                "(TEPATI SEKARANG, JANGAN TUNDA KE BESOK LAGI): "
+                "- Janjimu yang jatuh tempo hari ini (tepati sekarang kalau diminta): "
                 + "; ".join(due)
             )
         return "\n".join(lines)

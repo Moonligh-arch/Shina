@@ -216,9 +216,8 @@ def get_daily_world(now: datetime | None = None) -> str:
 
     web_part = f" Bahan bacaanmu hari ini: {web_note}" if web_note else ""
     return (
-        f"- Keseharianmu (Yumina Shina) di rumah saat ini ({current_phase}): "
-        f"{activity['detail']}. ({shared_note}){web_part} "
-        "PENTING: Ini kegiatanmu sendiri, BUKAN kegiatan suamimu; "
-        "ceritakan HANYA jika dia bertanya kamu lagi apa atau topiknya nyambung."
+        f"- Lagi di rumah ({current_phase}): {activity['detail']}. "
+        f"({shared_note}){web_part} "
+        "Ini kegiatanmu sendiri—ceritakan kalau dia nanya atau topiknya nyambung aja."
     )
 
