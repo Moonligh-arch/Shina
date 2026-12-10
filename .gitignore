@@ -23,3 +23,4 @@ data/*
 !data/shina_memory.vault
 legacy_v1/data/
 legacy_v1/generated/
+*.gguf

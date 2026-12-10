@@ -898,3 +898,131 @@ class ShinaMemory:
         )
         with self._lock, self._connect() as conn:
             conn.execute(sql, (s_clean[:400], t_clean[:300], now))
+
+    def get_archive_session_messages(
+        self, session_id: int
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, role, source, content, corrected_content, "
+                "badge, curation_status, created_at "
+                "FROM conversation_archive "
+                "WHERE session_id = ? ORDER BY id ASC",
+                (int(session_id),),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    @staticmethod
+    def _format_archive_context(ctx_raw: str) -> str:
+        try:
+            ctx = json.loads(ctx_raw or "{}")
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(ctx, dict) or not ctx:
+            return ""
+        lines: List[str] = []
+        if ctx.get("time_label"):
+            lines.append(f"- Sekarang: {ctx['time_label']}")
+        if ctx.get("mood"):
+            lines.append(
+                f"- Suasana hatimu: {ctx['mood']} "
+                f"(Kedekatan {ctx.get('closeness', 45)}/100, "
+                f"Cemburu {ctx.get('jealousy', 0)}/100)"
+            )
+        if ctx.get("daily_world"):
+            lines.append(str(ctx["daily_world"]))
+        if ctx.get("memory_context"):
+            lines.append(str(ctx["memory_context"]))
+        if ctx.get("extra_cue"):
+            lines.append(str(ctx["extra_cue"]))
+        return "\n".join(lines).strip()
+
+    def export_archive_jsonl(
+        self,
+        out_path: Path,
+        include_raw: bool = False,
+        include_idle: bool = False,
+        system_core: str = "",
+        window_msgs: int = 10,
+    ) -> Dict[str, Any]:
+        allowed = ("approved", "raw") if include_raw else ("approved",)
+        placeholders = ",".join("?" for _ in allowed)
+        idle_clause = "" if include_idle else "AND source = 'chat' "
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id, session_id, role, source, content, "
+                f"corrected_content, context_json "
+                f"FROM conversation_archive "
+                f"WHERE curation_status IN ({placeholders}) "
+                f"{idle_clause}"
+                f"ORDER BY session_id ASC, id ASC",
+                allowed,
+            ).fetchall()
+
+        sessions: Dict[int, List[Dict[str, Any]]] = {}
+        for r in rows:
+            sid = int(r["session_id"])
+            sessions.setdefault(sid, []).append(dict(r))
+
+        samples: List[Dict[str, Any]] = []
+        exported_turns = 0
+        used_sessions = 0
+
+        for _sid, items in sessions.items():
+            turns: List[Dict[str, str]] = []
+            last_ctx = ""
+            for item in items:
+                role = str(item["role"])
+                text = (
+                    str(item["corrected_content"]).strip()
+                    or str(item["content"]).strip()
+                )
+                if not text or role not in {"user", "assistant"}:
+                    continue
+                if role == "assistant" and not turns:
+                    continue
+                if turns and turns[-1]["role"] == role:
+                    # Hindari menumpuk dua balasan terpisah menjadi tembok teks;
+                    # simpan versi paling akhir jika role sama berurutan.
+                    turns[-1]["content"] = text
+                else:
+                    turns.append({"role": role, "content": text})
+                if role == "assistant":
+                    ctx_txt = self._format_archive_context(
+                        str(item.get("context_json", "{}"))
+                    )
+                    if ctx_txt:
+                        last_ctx = ctx_txt
+
+            if turns and turns[-1]["role"] == "user":
+                turns.pop()
+            if len(turns) < 2:
+                continue
+
+            used_sessions += 1
+            step = max(2, int(window_msgs) - (int(window_msgs) % 2))
+            for idx in range(0, len(turns), step):
+                chunk = turns[idx : idx + step]
+                if len(chunk) < 2:
+                    continue
+                sys_parts = [p for p in (system_core.strip(), last_ctx) if p]
+                sys_msg = "\n\n".join(sys_parts)
+                msgs = (
+                    [{"role": "system", "content": sys_msg}] + chunk
+                    if sys_msg
+                    else chunk
+                )
+                samples.append({"messages": msgs})
+                exported_turns += len(chunk)
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            for s in samples:
+                fh.write(json.dumps(s, ensure_ascii=False) + "\n")
+
+        return {
+            "sessions": used_sessions,
+            "samples": len(samples),
+            "messages": exported_turns,
+            "path": str(out_path),
+        }

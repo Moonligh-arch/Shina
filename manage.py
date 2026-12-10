@@ -323,6 +323,59 @@ def cmd_memory_forget(args: list[str]) -> None:
     print(f"🗑️  Ingatan #{mid} berhasil dihapus dari memori & indeks FTS5.")
 
 
+def cmd_archive_show(args: list[str]) -> None:
+    from shina_core.memory import ShinaMemory
+
+    if not args:
+        print("Gunakan: python manage.py archive:show <SESSION_ID>")
+        sys.exit(1)
+    try:
+        sid = int(args[0])
+    except ValueError:
+        print("❌ SESSION_ID harus berupa angka.")
+        sys.exit(1)
+
+    rows = ShinaMemory().get_archive_session_messages(sid)
+    if not rows:
+        print(f"📭 Tidak ada pesan di arsip sesi #{sid}.")
+        return
+    print(f"💬 Isi Arsip Sesi #{sid} ({len(rows)} pesan):")
+    for r in rows:
+        txt = (r["corrected_content"] or r["content"]).replace("\n", " / ")
+        mark = "✏️ " if r["corrected_content"] else ""
+        print(
+            f"  [#{r['id']}] [{r['curation_status']}] {r['role']}: "
+            f"{mark}{txt[:140]}"
+        )
+
+
+def cmd_export_jsonl(args: list[str]) -> None:
+    from shina_core.config import DATA_DIR
+    from shina_core.memory import ShinaMemory
+    from shina_core.persona import PERSONA_CORE
+
+    include_raw = "--include-raw" in args
+    include_idle = "--include-idle" in args
+    out_path = DATA_DIR / "exports" / "shina_train.jsonl"
+    if "--out" in args:
+        idx = args.index("--out")
+        if idx + 1 >= len(args):
+            print("❌ Sertakan path setelah --out.")
+            sys.exit(1)
+        out_path = Path(args[idx + 1])
+
+    res = ShinaMemory().export_archive_jsonl(
+        out_path=out_path,
+        include_raw=include_raw,
+        include_idle=include_idle,
+        system_core=PERSONA_CORE,
+    )
+    print(
+        f"📦 Ekspor selesai: {res['samples']} sampel multi-turn "
+        f"({res['messages']} pesan dari {res['sessions']} sesi) -> {res['path']}"
+    )
+
+
 def main() -> None:
     cmd = sys.argv[1].lower() if len(sys.argv) > 1 else "help"
     rest = sys.argv[2:]
@@ -340,6 +393,10 @@ def main() -> None:
         cmd_archive_status(rest)
     elif cmd == "archive:correct":
         cmd_archive_correct(rest)
+    elif cmd == "archive:show":
+        cmd_archive_show(rest)
+    elif cmd == "export:jsonl":
+        cmd_export_jsonl(rest)
     elif cmd == "memory:list":
         cmd_memory_list(rest)
     elif cmd == "memory:forget":
@@ -353,6 +410,8 @@ def main() -> None:
         print("  python manage.py archive:stats   # Rekap arsip percakapan & kurasi")
         print("  python manage.py archive:status <status> <--session ID|--id ID>")
         print('  python manage.py archive:correct <archive_id> "<balasan polesan>"')
+        print("  python manage.py archive:show <session_id>  # Intip isi arsip sesi")
+        print("  python manage.py export:jsonl [--include-raw] [--include-idle] [--out path]")
         print("  python manage.py memory:list [limit]   # Lihat daftar ingatan episodik")
         print("  python manage.py memory:forget <id>    # Hapus ingatan episodik berdasarkan ID")
 
