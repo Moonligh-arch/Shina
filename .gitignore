@@ -24,3 +24,4 @@ data/*
 legacy_v1/data/
 legacy_v1/generated/
 *.gguf
+Modelfile

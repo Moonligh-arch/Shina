@@ -62,7 +62,7 @@ Dokumen ini mencatat perjalanan pembangunan **Yumina Shina**: **Part 1** (Fondas
 - [x] **Eksportir Dataset Ber-Konteks (`manage.py export:jsonl`):** Mengekspor percakapan terpilih dari `conversation_archive` lengkap dengan blok konteks (`waktu`, `mood`, `closeness`, `memori`) pada setiap sampel multi-turn (terpisah dari pesan *idle* agar tidak menumpuk).
 - [x] **Pemolesan & Pengayaan Dataset v1 (*Distillation*):** Menjalankan distilasi via Token Harbor (`deepseek-v4.1-flash:free`) menggabungkan skenario *yandere*, *deredere*, dan chat kasual Indonesia (`341` sampel di `data/exports/shina_distilled.jsonl`).
 - [x] **Training QLoRA v1 di Google Colab Pro (`Unsloth`):** Melatih `unsloth/Qwen3.5-4B` dengan GPU Colab, mengekspor ke `Q4_K_M.gguf` (`2.62 GB`), dan memasangnya ke Ollama lokal sebagai model khusus `yumina-shina` (`~3.0 GB` RAM runtime).
-- [ ] **Dataset & Training v2 (*Yandere + Deredere* Lebih Dalam & Anti-Typo User):** Menjalankan `training/distill_v2.py` (~700 sampel dengan suntikan typo/slang realistis pada pesan `USER:` + stok *yandere*/*deredere* lebih banyak) dan melatih ulang `yumina-shina` v2 di Colab.
+- [x] **Dataset & Training v2 (*Yandere + Deredere* Lebih Dalam & Anti-Typo User):** Menjalankan `training/distill_v2.py` (~700 sampel dengan suntikan typo/slang realistis pada pesan `USER:` + stok *yandere*/*deredere* lebih banyak) dan melatih ulang `yumina-shina` v2 di Colab.
 - [ ] **Router Vision untuk Model Fine-Tuned:** Mengarahkan turn yang membawa lampiran gambar ke model berkemampuan Vision (karena GGUF hasil ekspor teks Unsloth tidak menyertakan proyektor gambar), sementara obrolan teks tetap memakai `yumina-shina`.
 
 ---
