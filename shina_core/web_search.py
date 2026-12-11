@@ -1,7 +1,8 @@
-"""Pencarian web baca-saja untuk bahan dunia harian Shina."""
+"""Pencarian web & baca halaman baca-saja untuk rasa ingin tahu Shina."""
 
 from datetime import datetime
 from html.parser import HTMLParser
+import ipaddress
 import json
 import re
 from typing import Any
@@ -13,7 +14,8 @@ from .config import DATA_DIR
 
 CACHE_FILE = DATA_DIR / "web_search_cache.json"
 MAX_FETCH_BYTES = 262_144
-MAX_CACHE_ENTRIES = 30
+MAX_CACHE_ENTRIES = 50
+_URL_RE = re.compile(r"https?://[^\s<>\]\"')]+", re.IGNORECASE)
 
 
 class _SearchParser(HTMLParser):
@@ -70,7 +72,10 @@ class _PageTextParser(HTMLParser):
         super().__init__()
         self._skip_depth = 0
         self._in_p = False
+        self._in_title = False
         self._buf: list[str] = []
+        self._title_buf: list[str] = []
+        self.title: str = ""
         self.paragraphs: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
@@ -78,12 +83,19 @@ class _PageTextParser(HTMLParser):
         if t in self._SKIP_TAGS:
             self._skip_depth += 1
             return
-        if self._skip_depth == 0 and t == "p":
+        if self._skip_depth == 0 and t == "title":
+            self._in_title = True
+            self._title_buf = []
+        elif self._skip_depth == 0 and t == "p":
             self._in_p = True
             self._buf = []
 
     def handle_data(self, data: str) -> None:
-        if self._skip_depth == 0 and self._in_p:
+        if self._skip_depth != 0:
+            return
+        if self._in_title:
+            self._title_buf.append(data)
+        elif self._in_p:
             self._buf.append(data)
 
     def handle_endtag(self, tag: str) -> None:
@@ -91,12 +103,46 @@ class _PageTextParser(HTMLParser):
         if t in self._SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
-        if t == "p" and self._in_p:
+        if t == "title" and self._in_title:
+            self._in_title = False
+            if not self.title:
+                self.title = " ".join("".join(self._title_buf).split())[:120]
+            self._title_buf = []
+        elif t == "p" and self._in_p:
             self._in_p = False
             text = " ".join("".join(self._buf).split())
             if len(text) >= 45:
                 self.paragraphs.append(text)
             self._buf = []
+
+
+def _is_safe_public_url(url: str) -> bool:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return False
+    if host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def extract_urls(text: str, limit: int = 2) -> list[str]:
+    found: list[str] = []
+    for m in _URL_RE.findall(text):
+        clean = m.rstrip(".,;:!?")
+        if _is_safe_public_url(clean) and clean not in found:
+            found.append(clean)
+        if len(found) >= limit:
+            break
+    return found
 
 
 def _unwrap_result_url(raw_url: str) -> str:
@@ -116,10 +162,9 @@ def _unwrap_result_url(raw_url: str) -> str:
         ).get("uddg", [])
         if uddg:
             u = unquote(uddg[0]).strip()
-    final_parsed = urlparse(u)
-    if final_parsed.scheme not in {"http", "https"}:
+    if not _is_safe_public_url(u):
         return ""
-    if "duckduckgo.com" in final_parsed.netloc:
+    if "duckduckgo.com" in urlparse(u).netloc:
         return ""
     return u
 
@@ -146,7 +191,11 @@ def _summarize_paragraphs(
     return cut + "…"
 
 
-def _fetch_page_summary(url: str, fallback_snippet: str) -> str:
+def _fetch_page_detail(
+    url: str, fallback_snippet: str = "", max_chars: int = 380
+) -> tuple[str, str]:
+    if not _is_safe_public_url(url):
+        return "", " ".join(fallback_snippet.split())[:max_chars]
     request = Request(
         url,
         headers={"User-Agent": "Mozilla/5.0 ShinaCompanion/1.0"},
@@ -155,14 +204,48 @@ def _fetch_page_summary(url: str, fallback_snippet: str) -> str:
         with urlopen(request, timeout=6) as response:
             ctype = (response.headers.get("Content-Type") or "").lower()
             if ctype and "html" not in ctype and "text/plain" not in ctype:
-                return " ".join(fallback_snippet.split())[:380]
+                return "", " ".join(fallback_snippet.split())[:max_chars]
             raw = response.read(MAX_FETCH_BYTES)
         html = raw.decode("utf-8", errors="replace")
         parser = _PageTextParser()
         parser.feed(html)
-        return _summarize_paragraphs(parser.paragraphs, fallback_snippet)
+        summary = _summarize_paragraphs(
+            parser.paragraphs, fallback_snippet, max_chars=max_chars
+        )
+        return parser.title, summary
     except Exception:
-        return " ".join(fallback_snippet.split())[:380]
+        return "", " ".join(fallback_snippet.split())[:max_chars]
+
+
+def _fetch_page_summary(url: str, fallback_snippet: str) -> str:
+    _title, summary = _fetch_page_detail(url, fallback_snippet)
+    return summary
+
+
+def fetch_url_summary(url: str) -> dict[str, Any] | None:
+    if not _is_safe_public_url(url):
+        return None
+    day = datetime.now().strftime("%Y-%m-%d")
+    cache_key = f"{day}:url:{url}"
+    cache = _load_cache()
+    if cache_key in cache and isinstance(cache[cache_key], dict):
+        return cache[cache_key]
+
+    title, summary = _fetch_page_detail(url, fallback_snippet="", max_chars=460)
+    if not summary:
+        return None
+    label = title or urlparse(url).netloc
+    entry: dict[str, Any] = {
+        "query": url,
+        "title": label,
+        "url": url,
+        "summary": summary,
+        "fetched_at": datetime.now().isoformat(timespec="seconds"),
+        "text": f"- {label}: {summary} (Sumber: {url})",
+    }
+    cache[cache_key] = entry
+    _save_cache(cache)
+    return entry
 
 
 def _load_cache() -> dict[str, Any]:
@@ -186,7 +269,7 @@ def _save_cache(cache: dict[str, Any]) -> None:
     tmp.replace(CACHE_FILE)
 
 
-def search_web_entry(query: str) -> dict[str, Any] | None:
+def search_web_entry(query: str, max_results: int = 2) -> dict[str, Any] | None:
     query = " ".join(query.split())[:160]
     if not query:
         return None
@@ -213,31 +296,43 @@ def search_web_entry(query: str) -> dict[str, Any] | None:
         parser = _SearchParser()
         parser.feed(html)
 
-        selected: dict[str, str] | None = None
-        for item in parser.results[:5]:
+        picks: list[dict[str, str]] = []
+        seen_urls: set[str] = set()
+        for item in parser.results[:8]:
             clean_url = _unwrap_result_url(item["url"])
-            if clean_url:
-                selected = {
+            if clean_url and clean_url not in seen_urls:
+                seen_urls.add(clean_url)
+                picks.append({
                     "title": item["title"],
                     "url": clean_url,
                     "snippet": item["snippet"],
-                }
+                })
+            if len(picks) >= max(1, min(3, int(max_results))):
                 break
 
-        if not selected:
+        if not picks:
             return None
 
-        summary = _fetch_page_summary(selected["url"], selected["snippet"])
-        if not summary:
-            summary = selected["snippet"]
+        lines: list[str] = []
+        summaries: list[str] = []
+        for idx, sel in enumerate(picks):
+            cap = 360 if idx == 0 else 220
+            _t, summ = _fetch_page_detail(
+                sel["url"], fallback_snippet=sel["snippet"], max_chars=cap
+            )
+            summ = summ or sel["snippet"]
+            if summ:
+                summaries.append(summ)
+            lines.append(f"- {sel['title']}: {summ} (Sumber: {sel['url']})")
 
+        primary = picks[0]
         entry: dict[str, Any] = {
             "query": query,
-            "title": selected["title"],
-            "url": selected["url"],
-            "summary": summary,
+            "title": primary["title"],
+            "url": primary["url"],
+            "summary": " | ".join(summaries)[:620],
             "fetched_at": datetime.now().isoformat(timespec="seconds"),
-            "text": f"- {selected['title']}: {summary} (Sumber: {selected['url']})",
+            "text": "\n".join(lines),
         }
         cache[cache_key] = entry
         _save_cache(cache)

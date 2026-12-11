@@ -155,6 +155,41 @@ def _store_daily_reading(
     _save_world(world)
 
 
+def record_world_discovery(
+    topic: str, note: str, source_url: str = "", now: datetime | None = None
+) -> None:
+    """Simpan temuan menarik hasil browsing Shina ke agenda hari ini."""
+    clean_note = " ".join(note.strip().split())[:200]
+    clean_topic = " ".join(topic.strip().split())[:60]
+    if not clean_note:
+        return
+    cur_now = now or datetime.now()
+    day_key = cur_now.strftime("%Y-%m-%d")
+    _get_today(cur_now)
+    world = _load_world()
+    day = next(
+        (item for item in world.get("days", []) if item.get("date") == day_key),
+        None,
+    )
+    if day is None:
+        return
+    discoveries = day.setdefault("discoveries", [])
+    if any(
+        str(d.get("note", "")).lower() == clean_note.lower()
+        for d in discoveries
+        if isinstance(d, dict)
+    ):
+        return
+    discoveries.append({
+        "topic": clean_topic or "riset bebas",
+        "note": clean_note,
+        "url": source_url.strip()[:240],
+        "at": cur_now.isoformat(timespec="seconds"),
+    })
+    day["discoveries"] = discoveries[-5:]
+    _save_world(world)
+
+
 def mark_current_activity_shared(
     now: datetime | None = None,
 ) -> None:
@@ -214,10 +249,21 @@ def get_daily_world(now: datetime | None = None) -> str:
                 web_note = str(entry.get("text", ""))
                 _store_daily_reading(today["date"], current_phase, entry)
 
+    discoveries = [
+        d for d in (today.get("discoveries") or [])
+        if isinstance(d, dict) and d.get("note")
+    ]
+    disc_part = ""
+    if discoveries:
+        latest = discoveries[-1]
+        disc_part = (
+            f" Hal baru yang sempat kamu cari tahu hari ini ({latest.get('topic', 'riset')}): "
+            f"{latest.get('note', '')}."
+        )
     web_part = f" Bahan bacaanmu hari ini: {web_note}" if web_note else ""
     return (
         f"- Lagi di rumah ({current_phase}): {activity['detail']}. "
-        f"({shared_note}){web_part} "
+        f"({shared_note}){web_part}{disc_part} "
         "Ini kegiatanmu sendiri—ceritakan kalau dia nanya atau topiknya nyambung aja."
     )
 

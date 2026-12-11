@@ -10,7 +10,12 @@ from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tup
 
 from skills.pycairo_art import PycairoArtSkill
 from .attachments import prepare_attachments
-from .world import get_daily_world, mark_current_activity_shared
+from .web_search import extract_urls, fetch_url_summary, search_web_entry
+from .world import (
+    get_daily_world,
+    mark_current_activity_shared,
+    record_world_discovery,
+)
 from .llm import CancelToken, OllamaClient
 from .memory import MAX_SESSIONS, ShinaMemory, _safe_int
 from .persona import build_system_prompt
@@ -48,23 +53,6 @@ FAST_PAMIT_RANGES = [
     (32, 42),
 ]
 
-_SLEEP_PAT = re.compile(
-    r"\b(mau tidur|tidur dulu|lanjut tidur|bobo dulu|ketiduran|"
-    r"istirahat tidur|good ?night|met tidur)\b",
-    re.IGNORECASE,
-)
-_BUSY_PAT = re.compile(
-    r"\b(fokus\s+\w+|mau\s+(kerja|ngoding|nugas|belajar|mandi|makan|"
-    r"sholat|salat|rapat|meeting|kuliah)|lanjut\s+(kerja|ngoding|"
-    r"nugas)|kerja\s+dulu|ngoding\s+dulu|nugas\s+dulu|mandi\s+dulu|"
-    r"makan\s+dulu|sedang\s+(fokus|ngerjain|mengerjakan|kerja|"
-    r"ngoding|nugas|belajar|mandi|makan|rapat|meeting|kuliah)|"
-    r"lagi\s+(ngerjain|mengerjakan|kerja|ngoding|nugas|belajar)|"
-    r"(ngerjain|mengerjakan)\s+(tugas|proyek|kerjaan))\b",
-    re.IGNORECASE,
-)
-
-
 _GARBAGE_VALS = {
     "", "none", "null", "nil", "-", "tidak ada", "kosong", "false", "n/a"
 }
@@ -83,15 +71,6 @@ def _clean_extracted(val: Any, min_len: int = 4) -> str:
     if len(txt) < min_len or txt.lower() in _GARBAGE_VALS:
         return ""
     return txt
-
-
-def _quick_detect_wait_mode(user_text: str) -> Optional[str]:
-    txt = user_text.strip()
-    if _SLEEP_PAT.search(txt):
-        return "pamit_tidur"
-    if _BUSY_PAT.search(txt):
-        return "pamit_sibuk"
-    return None
 
 
 _NL_SPLIT_RE = re.compile(r"\r?\n+")
@@ -286,6 +265,7 @@ class ShinaEngine:
         self.last_bubble_delay_range: Tuple[float, float] = (0.55, 0.85)
         self._turn_count: int = 0
         self.idle_streak: int = 0
+        self._last_idle_search_at: Optional[datetime] = None
         self._sub_lock = threading.Lock()
         self._bg_threads: List[threading.Thread] = []
         self._shutdown_done: bool = False
@@ -745,19 +725,33 @@ class ShinaEngine:
 
             with self.state._lock:
                 closeness = int(self.state.data.get("closeness", 45))
+                cur_mood = str(self.state.data.get("mood", "warm"))
             last_txt = (
                 self.history[-1]["content"] if self.history else "sapaan"
             )
+            idle_web = self._maybe_idle_web_curiosity(
+                cur_mood, cancel_token=cancel_token
+            )
+            if cancel_token and cancel_token.is_set():
+                return
+            idle_web_note = ""
+            if idle_web and idle_web.get("summary"):
+                idle_web_note = (
+                    f"\n[Bacaan ringan yang baru kamu cari sendiri "
+                    f"({idle_web.get('query', '')}): "
+                    f"{idle_web['summary'][:420]}]"
+                )
             mem_block = self.memory.build_memory_context(last_txt, closeness)
             daily_world = get_daily_world()
             ctx_snap = self._build_context_snapshot(
                 daily_world=daily_world,
                 mem_block=mem_block,
-                extra_cue=cue,
+                extra_cue=cue + idle_web_note,
             )
             sys_prompt = build_system_prompt(
                 self.state, mem_block, daily_world=daily_world
             )
+            sys_prompt += idle_web_note
 
             msgs: List[Dict[str, str]] = [
                 {"role": "system", "content": sys_prompt}
@@ -772,8 +766,6 @@ class ShinaEngine:
                 ),
             })
 
-            with self.state._lock:
-                cur_mood = str(self.state.data.get("mood", "warm"))
             max_b, gran, delay_rng = _pick_bubble_plan(cur_mood)
             self.last_bubble_delay_range = delay_rng
 
@@ -923,6 +915,134 @@ class ShinaEngine:
         self.last_artwork_path = svg_path
         self.last_artwork_id = art_id
         self.last_artwork_title = title[:80]
+
+    def _save_web_discovery(
+        self,
+        topic: str,
+        note: str,
+        source_url: str = "",
+        importance: int = 6,
+    ) -> None:
+        """Simpan temuan internet penting ke memori episodik dan catatan dunia."""
+        t_clean = topic.strip()[:60]
+        n_clean = " ".join(note.split())[:240]
+        if not t_clean or len(n_clean) < 12:
+            return
+        self.memory.add_memory(t_clean, n_clean, _clamp_int(importance, 3, 9, 6))
+        record_world_discovery(
+            t_clean, n_clean[:180], source_url=source_url.strip()
+        )
+
+    def _maybe_web_research(
+        self,
+        user_text: str,
+        has_attachments: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Putuskan secara otonom apakah perlu baca tautan atau cari info di web."""
+        urls = extract_urls(user_text, limit=1)
+        if urls:
+            entry = fetch_url_summary(urls[0])
+            if entry:
+                return entry
+
+        clean = user_text.strip()
+        if has_attachments or len(clean.split()) < 4:
+            return None
+
+        with self.state._lock:
+            cur_mood = str(self.state.data.get("mood", "playful"))
+        if cur_mood in {"sleepy", "angry"}:
+            return None
+
+        tail = "\n".join(
+            f"{'Dia' if m['role'] == 'user' else 'Yumina Shina'}: "
+            f"{' '.join(str(m['content']).split())[:140]}"
+            for m in self.history[-4:]
+        )
+        prompt = "\n".join([
+            "Kamu adalah insting keingintahuan Yumina Shina.",
+            "Tentukan apakah kamu ingin mencari info di internet sekarang "
+            "(misalnya berita terbaru, fakta teknis/coding, arti istilah, "
+            "resep/kesehatan, game/anime, atau hal yang bikin kamu penasaran).",
+            "Jawab false jika cuma obrolan perasaan, gombalan, atau sapaan biasa.",
+            ("Konteks chat barusan:\n" + tail) if tail else "",
+            f"Pesan Dia sekarang: {clean[:360]}",
+            'Balas JSON datar: {"search": true/false, '
+            '"query": "2-6 kata query pencarian publik tanpa nama pribadi/rahasia"}',
+        ])
+        res = self.llm.chat_json(
+            [{"role": "user", "content": prompt}], {"num_predict": 90}
+        )
+        if not res or res.get("search") is not True:
+            return None
+        query = _clean_extracted(res.get("query"), min_len=3)
+        if not query:
+            return None
+        return search_web_entry(query, max_results=2)
+
+    def _maybe_idle_web_curiosity(
+        self,
+        cur_mood: str,
+        cancel_token: Optional[CancelToken] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Sesekali cari bacaan publik ringan saat sedang santai menunggu."""
+        if cancel_token and cancel_token.is_set():
+            return None
+        if cur_mood not in {"playful", "warm", "chill"}:
+            return None
+        now = datetime.now()
+        if (
+            self._last_idle_search_at is not None
+            and (now - self._last_idle_search_at) < timedelta(minutes=20)
+        ):
+            return None
+        if random.random() >= 0.45:
+            return None
+
+        world_txt = get_daily_world(now)
+        tail = "\n".join(
+            f"{'Dia' if m['role'] == 'user' else 'Yumina Shina'}: "
+            f"{' '.join(str(m['content']).split())[:120]}"
+            for m in self.history[-4:]
+        )
+        prompt = "\n".join([
+            "Kamu adalah Yumina Shina yang lagi santai melihat internet.",
+            f"Suasana harimu:\n{world_txt[:220]}" if world_txt else "",
+            ("Obrolan terakhir:\n" + tail) if tail else "",
+            "Pilih 1 topik publik yang lagi bikin kamu penasaran untuk dicari "
+            "(JANGAN sertakan nama pribadi atau info privat).",
+            'Balas JSON datar: {"search": true/false, '
+            '"query": "2-6 kata pencarian publik", '
+            '"topic": "label topik 2-4 kata"}',
+        ])
+        self._last_idle_search_at = now
+        res = self.llm.chat_json(
+            [{"role": "user", "content": prompt}],
+            {"num_predict": 90},
+            cancel_token=cancel_token,
+        )
+        if (
+            not res
+            or res.get("search") is not True
+            or (cancel_token and cancel_token.is_set())
+        ):
+            return None
+        query = _clean_extracted(res.get("query"), min_len=3)
+        if not query:
+            return None
+        entry = search_web_entry(query, max_results=1)
+        if not entry or not entry.get("summary"):
+            return None
+        topic = _clean_extracted(res.get("topic"), min_len=3) or entry.get(
+            "title", query
+        )
+        self._save_web_discovery(
+            topic,
+            entry["summary"],
+            source_url=str(entry.get("url", "")),
+            importance=5,
+        )
+        return entry
 
     def _maybe_autonomous_art(
         self,
@@ -1123,7 +1243,11 @@ class ShinaEngine:
         return new_c, new_j, mood_after, j_cur, jd
 
     def _subconscious_tick_async(
-        self, user_text: str, reply: str, turn_no: int
+        self,
+        user_text: str,
+        reply: str,
+        turn_no: int,
+        web_entry: Optional[Dict[str, Any]] = None,
     ) -> None:
         now = datetime.now()
         with self.state._lock:
@@ -1198,9 +1322,10 @@ class ShinaEngine:
                     "orang ketiga/bohong nyata, jangan langsung hilang kalau "
                     "dia belum jelasin!).",
                     "- wait_mode: satu dr ngilang, pamit_sibuk, "
-                    "pamit_tidur (pilih pamit_sibuk jika Dia pamit ATAU "
-                    "menjelaskan sedang sibuk kerja/ngoding/nugas/proyek/"
-                    "mandi/makan/fokus urusan, walau tanpa kata pamit; "
+                    "pamit_tidur (pilih pamit_sibuk HANYA jika Dia pamit "
+                    "atau menjelaskan SEDANG/MAU sibuk kerja/ngoding/nugas/"
+                    "mandi/makan sekarang—BUKAN cerita masa lalu seperti "
+                    "'tadi malam/kemarin ngerjain tugas'; "
                     "pamit_tidur jika Dia pamit mau tidur; selain itu "
                     "pilih ngilang). Jika mode tunggu awal sudah "
                     "pamit_sibuk, PERTAHANKAN: chat pendek atau keluhan "
@@ -1251,10 +1376,26 @@ class ShinaEngine:
                         "diceritakan kelanjutannya oleh 'Dia', atau kosong \"\"",
                         "- inner_thought: 1 kalimat jujur isi hati Yumina Shina",
                     ])
+                if web_entry and web_entry.get("summary"):
+                    prompt_lines.extend([
+                        f"Bacaan internet barusan ({web_entry.get('query', '')}): "
+                        f"{web_entry['summary'][:450]}",
+                        "- web_mem_topic: topik singkat (2-4 kata) jika bacaan "
+                        "internet tadi punya info penting untuk diingat jangka "
+                        "panjang (ilmu, fakta teknis, kabar penting, atau minat "
+                        "kalian), atau kosong \"\"",
+                        "- web_mem_fact: 1 kalimat ringkasan inti terpenting dari "
+                        "bacaan internet tersebut (bukan HTML/link mentah), "
+                        "atau kosong \"\"",
+                        "- web_mem_importance: angka 4 sampai 9",
+                    ])
                 prompt = "\n".join(prompt_lines)
+                max_tok = (295 if substantive else 140) + (
+                    75 if web_entry else 0
+                )
                 res = self.llm.chat_json(
                     [{"role": "user", "content": prompt}],
-                    {"num_predict": 295 if substantive else 140},
+                    {"num_predict": max_tok},
                 )
                 if not res:
                     self._trace_mood_decision(
@@ -1269,6 +1410,18 @@ class ShinaEngine:
                         res, prev_mood, prev_wait, prev_reason, now
                     )
                 )
+                if web_entry:
+                    wm_t = _clean_extracted(res.get("web_mem_topic"), min_len=3)
+                    wm_f = _clean_extracted(res.get("web_mem_fact"), min_len=12)
+                    if wm_t and wm_f:
+                        self._save_web_discovery(
+                            wm_t,
+                            wm_f,
+                            source_url=str(web_entry.get("url", "")),
+                            importance=_safe_int(
+                                res.get("web_mem_importance"), 6
+                            ),
+                        )
                 if not substantive:
                     return
 
@@ -1407,15 +1560,9 @@ class ShinaEngine:
             self.state.save()
             return
 
-        quick_wm = _quick_detect_wait_mode(clean_text)
         with self.state._lock:
             current_wm = self.state.data.get("wait_mode", "ngilang")
-
-            if quick_wm:
-                self.state.data["wait_mode"] = quick_wm
-                if quick_wm != "pamit_sibuk":
-                    self.state.data["wait_reason"] = ""
-            elif current_wm != "pamit_sibuk":
+            if current_wm != "pamit_sibuk":
                 self.state.data["wait_mode"] = "ngilang"
                 self.state.data["wait_reason"] = ""
 
@@ -1434,16 +1581,27 @@ class ShinaEngine:
             had_morning_greet=had_morning_greet,
             has_attachments=bool(att_tags),
         )
+        web_entry = self._maybe_web_research(
+            clean_text, has_attachments=bool(att_tags)
+        )
+        web_note = ""
+        if web_entry and web_entry.get("summary"):
+            web_note = (
+                "\n[Info internet yang barusan kamu baca sendiri "
+                f"({web_entry.get('query', '')}): {web_entry['summary'][:650]}]\n"
+                "(Pakai seperlunya secara natural pakai bahasamu sendiri, "
+                "jangan tempel mentah teks artikel atau ngarang di luar fakta ini.)"
+            )
         ctx_snap = self._build_context_snapshot(
             daily_world=daily_world,
             mem_block=mem_block,
-            extra_cue=art_note,
+            extra_cue=art_note + web_note,
             attachments_meta=att_meta,
         )
         sys_prompt = build_system_prompt(
             self.state, mem_block, daily_world=daily_world
         )
-        sys_prompt += art_note
+        sys_prompt += art_note + web_note
 
         if had_morning_greet:
             sys_prompt += (
@@ -1517,7 +1675,7 @@ class ShinaEngine:
                 context_snapshot=ctx_snap,
             )
             self._subconscious_tick_async(
-                stored_user_text, reply, self._turn_count
+                stored_user_text, reply, self._turn_count, web_entry=web_entry
             )
             if had_morning_greet:
                 self.state.mark_morning_greeted()
