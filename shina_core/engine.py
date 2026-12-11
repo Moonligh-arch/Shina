@@ -964,14 +964,17 @@ class ShinaEngine:
             "Tentukan apakah kamu ingin mencari info di internet sekarang "
             "(misalnya berita terbaru, fakta teknis/coding, arti istilah, "
             "resep/kesehatan, game/anime, atau hal yang bikin kamu penasaran).",
-            "Jawab false jika cuma obrolan perasaan, gombalan, atau sapaan biasa.",
+            "Jawab false jika cuma curhat perasaan/masalah pribadi, "
+            "gombalan, atau sapaan biasa.",
             ("Konteks chat barusan:\n" + tail) if tail else "",
             f"Pesan Dia sekarang: {clean[:360]}",
             'Balas JSON datar: {"search": true/false, '
             '"query": "2-6 kata query pencarian publik tanpa nama pribadi/rahasia"}',
         ])
         res = self.llm.chat_json(
-            [{"role": "user", "content": prompt}], {"num_predict": 90}
+            [{"role": "user", "content": prompt}],
+            {"num_predict": 60},
+            timeout=15,
         )
         if not res or res.get("search") is not True:
             return None
@@ -1317,7 +1320,8 @@ class ShinaEngine:
                     "(obsessed=Topeng 2 manis-posesif & agak freaky saat "
                     "momen intim berdua, larut malam romantis, rindu berat, "
                     "atau dipancing manja obsesif—BUKAN saat kerja atau marah; "
-                    "flustered=polos salting digombalin; sad=sepi hampa; "
+                    "flustered=polos salting digombalin; warm=empati tulus "
+                    "saat dia curhat sedih/kecewa; sad=sepi hampa; "
                     "jealous/angry=Topeng 2 dingin-posesif HANYA jika ada "
                     "orang ketiga/bohong nyata, jangan langsung hilang kalau "
                     "dia belum jelasin!).",
@@ -1565,6 +1569,14 @@ class ShinaEngine:
             if current_wm != "pamit_sibuk":
                 self.state.data["wait_mode"] = "ngilang"
                 self.state.data["wait_reason"] = ""
+            if (
+                self.state.data.get("mood") == "sleepy"
+                and len(clean_text.split()) >= 6
+            ):
+                self.state.data["mood"] = "warm"
+                self.state.data["mood_note"] = (
+                    "Terjaga buat dengerin obrolanmu dengan serius."
+                )
 
             closeness = int(self.state.data.get("closeness", 45))
         self.state.save()

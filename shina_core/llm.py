@@ -131,6 +131,7 @@ class OllamaClient:
         messages: List[Dict[str, Any]],
         options: Optional[Dict[str, Any]] = None,
         cancel_token: Optional[CancelToken] = None,
+        timeout: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Panggilan non-streaming yang wajib mengembalikan JSON (untuk state/analisis)."""
         if cancel_token and cancel_token.is_set():
@@ -146,7 +147,8 @@ class OllamaClient:
         }
         try:
             resp = urllib.request.urlopen(
-                self._request(payload), timeout=120
+                self._request(payload),
+                timeout=timeout if timeout is not None else 120,
             )
             if cancel_token:
                 cancel_token.attach(resp)

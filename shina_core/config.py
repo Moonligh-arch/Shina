@@ -12,10 +12,10 @@ DEFAULT_MODEL = "yumina-shina-v3"
 CHAT_OPTIONS = {
     "num_ctx": 4096,
     "num_predict": 220,
-    "temperature": 0.75,
-    "top_p": 0.88,
+    "temperature": 0.65,
+    "top_p": 0.85,
     "top_k": 40,
-    "repeat_penalty": 1.07,
+    "repeat_penalty": 1.08,
     "stop": [
         "\nUser:", "\nKamu:", "\nDia:",
         "\nSonatha:", "\nPengguna:",
